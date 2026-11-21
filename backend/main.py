@@ -1,6 +1,4 @@
 import os
-import contextvars
-import uuid
 import time
 import base64
 import hashlib
@@ -152,26 +150,6 @@ BLOCKED_VERSION_PHRASES = (
     "8d audio",
 )
 
-# Balanced policy: keep obvious karaoke/tribute/imitation products hard-blocked,
-# but let ordinary covers/remakes survive as recognition evidence. They can then
-# be canonicalized to the original when catalog evidence is strong.
-HARD_BLOCKED_VERSION_PHRASES = tuple(
-    phrase for phrase in BLOCKED_VERSION_PHRASES
-    if "cover" not in phrase and phrase not in {"originally performed by"}
-)
-
-SOFT_COVER_PHRASES = (
-    "instrumental cover",
-    "cover version",
-    "acoustic cover",
-    "piano cover",
-    "guitar cover",
-    "orchestral cover",
-    "cover by",
-    "originally performed by",
-)
-
-
 # These are not hard-blocked because a major artist can legitimately release an
 # official remix or alternate version. They are, however, strongly disfavored.
 STRONG_DERIVATIVE_PHRASES = (
@@ -232,7 +210,7 @@ _VERSION_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
-app = FastAPI(title="Reczt Song Recognition Engine", version="3.4")
+app = FastAPI(title="Reczt Song Recognition Engine", version="3.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
@@ -241,29 +219,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# A request budget is shared with provider worker threads. Catalog enrichment
-# must not leave the iPhone waiting behind SDK retries for several minutes.
-RECOGNITION_BUDGET_SECONDS = max(5.0, min(28.0, float(os.getenv("RECOGNITION_BUDGET_SECONDS", "28"))))
-_request_deadline = contextvars.ContextVar("reczt_request_deadline", default=None)
-
-class RecognitionBudgetExceeded(TimeoutError):
-    pass
-
-def remaining_budget() -> float:
-    deadline = _request_deadline.get()
-    return max(0.0, deadline - time.monotonic()) if deadline is not None else RECOGNITION_BUDGET_SECONDS
-
-def provider_timeout(connect: float = 2.5, read: float = 5.0) -> Tuple[float, float]:
-    remaining = remaining_budget()
-    if remaining < 0.25:
-        raise RecognitionBudgetExceeded()
-    connection = min(connect, max(0.05, remaining * 0.20))
-    return connection, min(read, max(0.05, remaining - connection))
-
-def submit_recognition_work(executor, function, *args):
-    context = contextvars.copy_context()
-    return executor.submit(context.run, function, *args)
 
 # =====================================================================
 # SMALL HELPERS
@@ -299,8 +254,6 @@ def normalize_score(value: Any, default: Optional[float] = None) -> Optional[flo
     try:
         score = float(value)
     except (TypeError, ValueError):
-        return default
-    if not math.isfinite(score) or score < 0 or score > 100:
         return default
     if score > 1.0:
         score /= 100.0
@@ -371,87 +324,6 @@ def sanitize_artist_name(value: Any) -> str:
     return cleaned
 
 
-def artist_name_is_suspicious(value: Any) -> bool:
-    """Return True when an artist string looks corrupted rather than like a name.
-
-    This is intentionally more conservative than ``sanitize_artist_name``.  It
-    preserves legitimate punctuation-heavy artist names (P!nk, AC/DC, will.i.am,
-    Ke$ha, !!!) and non-Latin scripts, while flagging control/mojibake-heavy or
-    mostly-symbol strings so catalog metadata can repair them.
-    """
-    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
-    if not raw:
-        return True
-    if raw == "!!!":
-        return False
-
-    # Explicit corruption signals seen in malformed provider metadata.
-    if "\ufffd" in raw:
-        return True
-    if any(0x2500 <= ord(ch) <= 0x259F for ch in raw):
-        return True
-    if any(unicodedata.category(ch).startswith("C") for ch in raw):
-        return True
-    if sum(raw.count(marker) for marker in ("Ã", "Â", "Ð", "Ñ", "�")) >= 2:
-        return True
-
-    cleaned = sanitize_artist_name(raw)
-    if not cleaned:
-        return True
-
-    visible = [ch for ch in cleaned if not ch.isspace()]
-    if not visible:
-        return True
-    meaningful = [
-        ch for ch in visible
-        if unicodedata.category(ch)[:1] in {"L", "M", "N"}
-    ]
-    punctuation_or_symbols = [
-        ch for ch in visible
-        if unicodedata.category(ch)[:1] in {"P", "S"}
-    ]
-
-    # Normal artist punctuation is fine.  A longer value in which symbols rival
-    # letters/numbers is much more likely to be provider garbage.
-    if len(visible) >= 5:
-        meaningful_ratio = len(meaningful) / len(visible)
-        symbol_ratio = len(punctuation_or_symbols) / len(visible)
-        if meaningful_ratio < 0.40 or symbol_ratio > 0.60:
-            return True
-
-    # Repeated unusual glyph runs are another strong corruption signal.
-    if re.search(r"[^\w\s.'’&+!/$-]{4,}", cleaned, flags=re.UNICODE):
-        return True
-
-    return False
-
-
-def title_name_is_suspicious(value: Any) -> bool:
-    """Flag obviously corrupted display titles without over-policing punctuation."""
-    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
-    if not raw:
-        return True
-    if "\ufffd" in raw:
-        return True
-    if any(0x2500 <= ord(ch) <= 0x259F for ch in raw):
-        return True
-    if any(unicodedata.category(ch).startswith("C") for ch in raw):
-        return True
-
-    visible = [ch for ch in raw if not ch.isspace()]
-    meaningful = [
-        ch for ch in visible
-        if unicodedata.category(ch)[:1] in {"L", "M", "N"}
-    ]
-    if not visible or not meaningful:
-        return True
-    if len(visible) >= 5 and (len(meaningful) / len(visible)) < 0.35:
-        return True
-    if re.search(r"[^\w\s.'’&+!/$()\[\]-]{5,}", raw, flags=re.UNICODE):
-        return True
-    return False
-
-
 def fallback_artist_for_title(title: str) -> str:
     normalized = clean_text(title)
     if normalized in {"happy birthday", "happy birthday to you"}:
@@ -482,16 +354,16 @@ def version_kind(title: str, artist: str = "") -> str:
     # Tribute/cover branding is often placed in the artist field, so the hard
     # reject scans title + artist. Remix/live descriptors, however, are evaluated
     # on the title only so an artist name cannot accidentally trigger them.
-    if any(phrase in combined for phrase in HARD_BLOCKED_VERSION_PHRASES):
+    if any(phrase in combined for phrase in BLOCKED_VERSION_PHRASES):
         return "blocked_cover_or_novelty"
 
-    if any(phrase in combined for phrase in SOFT_COVER_PHRASES) or re.search(
+    if re.search(
         r"(?:\(|\[|\-|–|—|:)\s*(?:cover|remake)(?:\s+version)?\b|"
         r"\b(?:cover|remake)\s+version\b",
         title_text,
         flags=re.IGNORECASE,
     ):
-        return "cover"
+        return "blocked_cover_or_novelty"
 
     if any(phrase in title_text for phrase in STRONG_DERIVATIVE_PHRASES):
         if re.search(r"\b(?:club|dance|extended|dj|dub|house|techno|festival|vip)\b", title_text):
@@ -582,10 +454,6 @@ def version_preference_penalty(
 
     if kind == "blocked_cover_or_novelty":
         return 1.0
-    if kind == "cover":
-        # Prefer a confirmed original, but do not throw away a useful recognition
-        # result just because a provider labels it as a cover.
-        return 0.06 if popularity >= 0.70 else 0.09
     if kind == "club_or_extended_mix":
         return 0.30 if popularity >= 0.75 else 0.36 if popularity >= 0.50 else 0.42
     if kind == "bootleg_or_rework":
@@ -746,25 +614,6 @@ def trim_pcm_wav_silence(input_path: str, output_path: str, environment: str) ->
         shutil.copyfile(input_path, output_path)
 
 
-def wav_has_signal(path: str) -> Optional[bool]:
-    """Reject digital silence without imposing a loudness floor on quiet singers.
-
-    Unknown/malformed containers return None for the existing provider handling.
-    This is not a voice classifier; nonzero room noise still needs recognition.
-    """
-    try:
-        with wave.open(path, "rb") as audio:
-            width = audio.getsampwidth()
-            while True:
-                data = audio.readframes(8192)
-                if not data:
-                    return False
-                if (any(value != 128 for value in data) if width == 1 else any(data)):
-                    return True
-    except (wave.Error, OSError, EOFError):
-        return None
-
-
 def wav_duration_seconds(path: str) -> float:
     """Return PCM WAV duration, or 0.0 when the file cannot be inspected."""
     try:
@@ -898,7 +747,7 @@ def build_acr_audio_passes(
             ):
                 passes.append((f"window_{start:.2f}", segment_path))
 
-    # Four ACR calls is a deliberate quality/latency/cost ceiling.
+    # Four concurrent ACR calls is a deliberate quality/latency/cost ceiling.
     return passes[:4]
 
 
@@ -988,30 +837,21 @@ def recognize_with_acrcloud(audio_path: str) -> Tuple[str, List[Dict[str, Any]]]
                 identify_url,
                 data=request_data,
                 files={"sample": ("reczt.wav", audio_file, "audio/wav")},
-                timeout=provider_timeout(4, ACR_TIMEOUT_SECONDS),
+                timeout=(4, ACR_TIMEOUT_SECONDS),
             )
-        if response.status_code == 429:
-            return "quota_exceeded", []
-        if response.status_code in (401, 403):
-            return "authentication_error", []
         response.raise_for_status()
         payload = response.json()
-    except (requests.Timeout, RecognitionBudgetExceeded):
-        return "timeout", []
     except Exception as exc:
-        print(f"[ACRCLOUD ERROR] type={type(exc).__name__}")
-        return "provider_error", []
+        print(f"[ACRCLOUD ERROR] {exc}")
+        return "error", []
 
-    try:
-        status_code = int(payload.get("status", {}).get("code", -1))
-    except (ValueError, TypeError):
-        status_code = -1
+    status_code = payload.get("status", {}).get("code", -1)
     if status_code == 3003:
         print("[ACRCLOUD QUOTA] requests limit exceeded")
         return "quota_exceeded", []
     if status_code != 0:
-        print(f"[ACRCLOUD STATUS] code={status_code}")
-        return ("no_match" if status_code == 1001 else "provider_error"), []
+        print(f"[ACRCLOUD NO MATCH] status={payload.get('status')}")
+        return "no_match", []
 
     metadata = payload.get("metadata") or {}
     if metadata.get("humming"):
@@ -1027,11 +867,11 @@ def recognize_with_acrcloud(audio_path: str) -> Tuple[str, List[Dict[str, Any]]]
             continue
         title = str(item.get("title") or item.get("name") or "").strip()
         artist = extract_artist(item)
-        if not title or title_name_is_suspicious(title) or is_unwanted_version(title, artist):
+        if not title or is_unwanted_version(title, artist):
             continue
 
-        confidence = next((value for key in ("score", "confidence", "humming_score", "match_score")
-            if (value := normalize_score(item.get(key))) is not None), None)
+        default_score = 0.55 if kind == "humming" else 0.88
+        confidence = normalize_score(item.get("score"), default=default_score)
         candidate = {
             "title": title,
             "artist": artist,
@@ -1055,7 +895,7 @@ def recognize_with_acrcloud(audio_path: str) -> Tuple[str, List[Dict[str, Any]]]
 def _aggregate_acr_pass_results(
     pass_results: List[Tuple[str, str, List[Dict[str, Any]]]],
 ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
-    """Keep measured ACR scores separate from crop/rank agreement."""
+    """Aggregate ACR pass evidence using the existing confidence/vote formulas."""
     aggregated: List[Dict[str, Any]] = []
     kinds: Dict[str, int] = {}
 
@@ -1065,10 +905,9 @@ def _aggregate_acr_pass_results(
 
         # A lower-ranked result can still be useful consensus evidence, but cap
         # each pass so one noisy response cannot overwhelm the vote.
-        for position, candidate in enumerate(candidates[:4], start=1):
+        for candidate in candidates[:4]:
             incoming = dict(candidate)
-            incoming_conf = normalize_score(incoming.get("confidence")) or 0.0
-            is_top = incoming.get("acrcloud_rank", position) == 1
+            incoming_conf = float(incoming.get("confidence") or 0.0)
 
             matched: Optional[Dict[str, Any]] = None
             best_strength = 0.0
@@ -1083,7 +922,6 @@ def _aggregate_acr_pass_results(
                 incoming["acr_pass_labels"] = [label]
                 incoming["acr_confidence_sum"] = incoming_conf
                 incoming["acr_max_confidence"] = incoming_conf
-                incoming["acr_top_pass_scores"] = {label: incoming_conf} if is_top else {}
                 aggregated.append(incoming)
                 continue
 
@@ -1098,10 +936,6 @@ def _aggregate_acr_pass_results(
                 ) + incoming_conf
 
             matched["acr_pass_labels"] = labels
-            top_scores = dict(matched.get("acr_top_pass_scores") or {})
-            if is_top:
-                top_scores[label] = incoming_conf
-            matched["acr_top_pass_scores"] = top_scores
             matched["acr_max_confidence"] = max(
                 float(matched.get("acr_max_confidence") or 0.0),
                 incoming_conf,
@@ -1114,7 +948,6 @@ def _aggregate_acr_pass_results(
                     "acr_pass_labels": matched.get("acr_pass_labels"),
                     "acr_confidence_sum": matched.get("acr_confidence_sum"),
                     "acr_max_confidence": matched.get("acr_max_confidence"),
-                    "acr_top_pass_scores": matched.get("acr_top_pass_scores"),
                 }
                 matched.update(incoming)
                 matched.update(protected)
@@ -1136,12 +969,13 @@ def _aggregate_acr_pass_results(
             votes,
         )
 
-        # Crops overlap and use the same recognizer. Repeated guesses must not
-        # manufacture a higher probability than the provider actually measured.
-        candidate["confidence"] = round(max_conf, 4)
+        # Repeatability is evidence, but the provider's actual confidence remains
+        # dominant. This avoids turning several mediocre guesses into certainty.
+        vote_bonus = min(0.11, 0.035 * max(0, votes - 1))
+        consistency_bonus = 0.02 if votes >= 2 and mean_conf >= 0.55 else 0.0
+        confidence = min(0.98, max_conf + vote_bonus + consistency_bonus)
+        candidate["confidence"] = round(confidence, 4)
         candidate["score"] = candidate["confidence"]
-        candidate["audio_confidence"] = candidate["confidence"]
-        candidate["acr_top_votes"] = len(candidate.get("acr_top_pass_scores") or {})
         candidate["acr_mean_confidence"] = round(mean_conf, 4)
         candidate["acr_passes_attempted"] = passes_attempted
         candidate["source"] = f"{candidate.get('source', 'acrcloud')}+multipass"
@@ -1166,7 +1000,7 @@ def _aggregate_acr_pass_results(
     meta = {
         "passes_attempted": passes_attempted,
         "passes_with_candidates": sum(1 for _, _, c in pass_results if c),
-        "top_votes": int(aggregated[0].get("acr_top_votes") or 0)
+        "top_votes": int(aggregated[0].get("acr_pass_votes") or 0)
         if aggregated
         else 0,
         "top_mean_confidence": float(
@@ -1178,85 +1012,17 @@ def _aggregate_acr_pass_results(
     return dominant_kind, aggregated, meta
 
 
-def confirmed_audio_match(
-    candidates: List[Dict[str, Any]],
-    environment: str,
-    background_queue: bool = False,
-) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
-    """Conservative server gate, independent of catalog/search rankings.
-
-    These are safety bounds, not a calibration claim about ACR's probability.
-    A repeated top-ranked melody needs consistent measured scores and a clear
-    margin. A single pass needs exceptionally strong evidence. No client option
-    can turn a search result or weak/ambiguous audio guess into success.
-    """
-    def measured_score(candidate: Dict[str, Any]) -> Optional[float]:
-        return normalize_score(candidate.get("acr_max_confidence", candidate.get("confidence")))
-
-    measured = [
-        dict(c) for c in candidates
-        if str(c.get("source") or "").startswith("acrcloud_")
-        and measured_score(c) is not None
-    ]
-    measured.sort(key=lambda c: measured_score(c) or 0.0, reverse=True)
-    meta: Dict[str, Any] = {"audio_gate": "no_audio_evidence"}
-    if not measured:
-        return None, meta
-
-    top = measured[0]
-    score = measured_score(top) or 0.0
-    second = measured_score(measured[1]) if len(measured) > 1 else 0.0
-    margin = score - (second or 0.0)
-    top_scores = [
-        value for raw in (top.get("acr_top_pass_scores") or {}).values()
-        if (value := normalize_score(raw)) is not None
-    ]
-    attempts = int(top.get("acr_passes_attempted") or 1)
-    kind = str(top.get("recognition_type") or "")
-    meta.update(audio_confidence=score, audio_runner_up_margin=round(margin, 4),
-                audio_top_votes=len(top_scores))
-    if kind not in {"music", "humming"} or not top_scores:
-        meta["audio_gate"] = "no_top_ranked_audio_support"
-        return None, meta
-
-    adjustment = (
-        (.03 if environment in {"loud", "outdoors"} else 0.0)
-        + (.02 if background_queue else 0.0)
-    )
-    repeated_floor = (.86 if kind == "music" else .82) + adjustment
-    single_floor = min(.99, (.95 if kind == "music" else .94) + adjustment)
-    consistent = (
-        len(top_scores) >= 2
-        and len(top_scores) / max(1, attempts) >= .5
-        and sum(value >= repeated_floor - .04 for value in top_scores) >= 2
-        and sum(top_scores) / len(top_scores) >= repeated_floor - .04
-        and score >= repeated_floor
-    )
-    single = attempts == 1 and len(top_scores) == 1 and score >= single_floor
-    if not (consistent or single):
-        meta["audio_gate"] = "insufficient_consistent_audio"
-        return None, meta
-    if margin + 1e-9 < (.15 if background_queue else .12):
-        meta["audio_gate"] = "ambiguous_audio"
-        return None, meta
-
-    top.update(confidence=score, score=score, audio_confidence=score,
-               audio_match_verified=True)
-    meta["audio_gate"] = "passed"
-    return top, meta
-
-
 def recognize_with_acrcloud_consensus(
     raw_path: str,
     processed_path: str,
     temp_dir: str,
     environment: str,
-    background_queue: bool = False,
 ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
-    """Stop once the same audio-evidence policy used by the API is satisfied.
+    """Run ACR passes adaptively, stopping as soon as existing rules are decisive.
 
-    Strong results can use one provider request; harder cases have the existing
-    four-call ceiling. Do not reserve time for unverified lyric search.
+    The confidence thresholds, vote bonuses, and candidate scoring are unchanged.
+    Strong results commonly use one provider request; harder cases can use up to
+    the existing four-call ceiling. ACR quota exhaustion stops additional calls.
     """
     passes = build_acr_audio_passes(raw_path, processed_path, temp_dir)
     pass_results: List[Tuple[str, str, List[Dict[str, Any]]]] = []
@@ -1271,19 +1037,14 @@ def recognize_with_acrcloud_consensus(
 
     stop_reason = "exhausted"
     quota_exceeded = False
-    provider_statuses = []
 
     for label, path in passes:
-        if remaining_budget() < 0.25:
-            stop_reason = "request_budget"
-            break
         try:
             kind, candidates = recognize_with_acrcloud(path)
         except Exception as exc:
             print(f"[ACR PASS ERROR] label={label} type={type(exc).__name__}")
             continue
 
-        provider_statuses.append(kind)
         for candidate in candidates:
             candidate["acr_pass_label"] = label
         pass_results.append((label, kind, candidates))
@@ -1293,18 +1054,14 @@ def recognize_with_acrcloud_consensus(
             stop_reason = "quota_exceeded"
             break
 
-        if kind in {"authentication_error", "provider_error", "timeout"}:
-            stop_reason = kind
-            break
         dominant_kind, aggregated, meta = _aggregate_acr_pass_results(pass_results)
-        if acr_result_is_decisive(dominant_kind, aggregated, environment, background_queue):
+        if acr_result_is_decisive(dominant_kind, aggregated, environment):
             stop_reason = "decisive"
             break
 
     dominant_kind, aggregated, meta = _aggregate_acr_pass_results(pass_results)
     meta["quota_exceeded"] = quota_exceeded
     meta["adaptive_stop_reason"] = stop_reason
-    meta["provider_statuses"] = provider_statuses
     print(
         f"[ACR MULTIPASS] passes={meta['passes_attempted']} "
         f"candidate_passes={meta['passes_with_candidates']} "
@@ -1318,12 +1075,21 @@ def acr_result_is_decisive(
     kind: str,
     candidates: List[Dict[str, Any]],
     environment: str,
-    background_queue: bool = False,
 ) -> bool:
     if not candidates:
         return False
 
     top_candidate = candidates[0]
+    top = float(top_candidate.get("confidence") or 0.0)
+    second = (
+        float(candidates[1].get("confidence") or 0.0)
+        if len(candidates) > 1
+        else None
+    )
+    votes = int(top_candidate.get("acr_pass_votes") or 1)
+    passes = int(top_candidate.get("acr_passes_attempted") or 1)
+    noise_adjustment = 0.025 if environment in {"loud", "outdoors"} else 0.0
+
     top_title = str(top_candidate.get("title") or "")
     top_artist = str(top_candidate.get("artist") or "")
     top_variant_penalty = version_preference_penalty(
@@ -1335,8 +1101,23 @@ def acr_result_is_decisive(
     if top_variant_penalty >= 0.045:
         return False
 
-    confirmed, _ = confirmed_audio_match(candidates, environment, background_queue)
-    return confirmed is not None
+    # Multi-pass agreement is more important than a single provider score.
+    if passes >= 2 and votes < 2 and top < 0.93:
+        return False
+
+    if kind == "music":
+        threshold = 0.84 + noise_adjustment
+    else:
+        threshold = 0.73 + noise_adjustment
+
+    if top < threshold:
+        return False
+
+    if second is None:
+        return votes >= 2 or top >= 0.91
+
+    gap = top - second
+    return gap >= 0.075 or top >= 0.93
 
 
 # =====================================================================
@@ -1428,10 +1209,7 @@ def transcribe_with_groq(
 
     try:
         with open(audio_path, "rb") as audio_file:
-            if remaining_budget() < 0.25:
-                raise RecognitionBudgetExceeded()
-            bounded_client = groq_client.with_options(timeout=min(12.0, remaining_budget()), max_retries=0)
-            transcript = bounded_client.audio.transcriptions.create(
+            transcript = groq_client.audio.transcriptions.create(
                 model=model,
                 file=audio_file,
                 language=language,
@@ -1487,21 +1265,25 @@ def transcribe_with_groq(
 
 
 def transcript_looks_useful(text: str) -> bool:
+    words = [w for w in re.split(r"\s+", text.strip()) if w]
+    if len(words) < 3:
+        return False
     normalized = clean_text(text)
-    words = normalized.split()
-    # Repeated multiword phrases are normal lyrics. A ratio-based uniqueness
-    # cutoff rejected repeated choruses; reject only tiny/single-token output.
-    return len(words) >= 3 and len(normalized) >= 10 and len(set(words)) >= 3
+    if len(normalized) < 10:
+        return False
+    # Whisper hallucinations on silence often repeat the same short token.
+    unique_ratio = len(set(words)) / max(1, len(words))
+    return unique_ratio >= 0.35
 
 
 def build_lyric_queries(lyrics: str) -> List[str]:
     words = [w for w in lyrics.strip().split() if w]
     if not words:
         return []
-    if len(words) <= 7:
+    if len(words) <= 8:
         return [" ".join(words)]
 
-    window = 5
+    window = 7
     starts = [0]
     if len(words) >= 14:
         starts.append(max(0, len(words) // 2 - window // 2))
@@ -1521,7 +1303,6 @@ def build_lyric_queries(lyrics: str) -> List[str]:
 def genius_candidates_from_lyrics(
     lyrics: str,
     language: str,
-    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     if not GENIUS_ACCESS_TOKEN or not lyrics.strip():
         return []
@@ -1531,39 +1312,44 @@ def genius_candidates_from_lyrics(
 
     queries = build_lyric_queries(lyrics)
 
-    def search_query(query_index: int, query: str) -> Tuple[int, List[Dict[str, Any]], str]:
+    def search_query(
+        query_index: int,
+        query: str,
+    ) -> Tuple[int, List[Dict[str, Any]]]:
         try:
-            response = requests.get("https://api.genius.com/search", params={"q": query},
-                headers=headers, timeout=provider_timeout(2.5, 5))
+            response = requests.get(
+                "https://api.genius.com/search",
+                params={"q": query},
+                headers=headers,
+                timeout=(2.5, 5),
+            )
             if response.status_code != 200:
-                return query_index, [], "http_" + str(response.status_code)
-            hits = response.json().get("response", {}).get("hits", [])[:7]
-            return query_index, hits if isinstance(hits, list) else [], "ok"
+                return query_index, []
+            hits = response.json().get("response", {}).get("hits", [])[:5]
+            return query_index, hits if isinstance(hits, list) else []
         except Exception as exc:
-            print(f"[GENIUS ERROR] type={type(exc).__name__}")
-            return query_index, [], "error"
+            print(f"[GENIUS ERROR] {exc}")
+            return query_index, []
 
-    query_results: List[Tuple[int, List[Dict[str, Any]], str]] = []
+    query_results: List[Tuple[int, List[Dict[str, Any]]]] = []
     with ThreadPoolExecutor(
         max_workers=min(4, max(1, len(queries)))
     ) as executor:
         futures = [
-            submit_recognition_work(executor, search_query, i, q)
+            executor.submit(search_query, i, q)
             for i, q in enumerate(queries)
         ]
         for future in as_completed(futures):
             query_results.append(future.result())
 
-    if diagnostics is not None:
-        diagnostics.setdefault("genius_statuses", []).extend(status for _, _, status in query_results)
-    for query_index, hits, _ in query_results:
+    for query_index, hits in query_results:
         for rank, hit in enumerate(hits):
             result = hit.get("result") or {}
             title = str(result.get("title") or "").strip()
             artist = sanitize_artist_name(
                 (result.get("primary_artist") or {}).get("name")
             )
-            if not title or title_name_is_suspicious(title) or is_unwanted_version(title, artist):
+            if not title or is_unwanted_version(title, artist):
                 continue
 
             key = str(result.get("id") or candidate_key(title, artist))
@@ -1573,12 +1359,8 @@ def genius_candidates_from_lyrics(
                 aggregated[key] = {
                     "title": title,
                     "artist": artist,
-                    # Genius search is discovery, not an audio/lyric comparison.
-                    # A first search hit is never a measured song confidence.
-                    "confidence": None,
-                    "score": None,
-                    "search_rank_score": max(0.0, rank_score),
-                    "recognition_evidence": "search_only",
+                    "confidence": max(0.44, rank_score),
+                    "score": max(0.44, rank_score),
                     "language": language,
                     "source": "groq_genius",
                     "genius_hits": 1,
@@ -1587,12 +1369,16 @@ def genius_candidates_from_lyrics(
                 current["genius_hits"] = (
                     int(current.get("genius_hits", 1)) + 1
                 )
-                # These queries overlap; recurrence is not independent evidence.
-                current["search_rank_score"] = max(
-                    current.get("search_rank_score") or 0.0, rank_score)
+                # Appearing for more than one independent lyric snippet is much
+                # stronger evidence than a single Genius search ranking.
+                boosted = (
+                    max(current.get("confidence") or 0.0, rank_score) + 0.055
+                )
+                current["confidence"] = min(0.84, boosted)
+                current["score"] = current["confidence"]
 
     results = list(aggregated.values())
-    results.sort(key=lambda c: c.get("search_rank_score") or 0.0, reverse=True)
+    results.sort(key=lambda c: c.get("confidence") or 0.0, reverse=True)
     return results[:5]
 
 
@@ -1633,10 +1419,11 @@ def _merge_groq_candidate_sets(
     first: List[Dict[str, Any]],
     second: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Deduplicate search suggestions without inventing recognition confidence.
+    """Merge Turbo and full-V3 Genius evidence.
 
-    Two speech models searching the same catalog are correlated discovery, not
-    a measurement that the recording matches a song.
+    Agreement between the two independent Whisper passes receives a small
+    confidence boost while keeping the existing `groq_genius` source name so
+    the rest of Reczt's enrichment/ranking code remains backward compatible.
     """
     merged: Dict[str, Dict[str, Any]] = {}
 
@@ -1649,8 +1436,6 @@ def _merge_groq_candidate_sets(
 
             key = candidate_key(title, artist)
             incoming = dict(candidate)
-            incoming["confidence"] = None
-            incoming["score"] = None
 
             if key not in merged:
                 incoming["groq_model_votes"] = 1
@@ -1658,6 +1443,8 @@ def _merge_groq_candidate_sets(
                 continue
 
             current = merged[key]
+            current_score = float(current.get("confidence") or 0.0)
+            incoming_score = float(incoming.get("confidence") or 0.0)
             votes = int(current.get("groq_model_votes") or 1) + 1
 
             current["groq_model_votes"] = votes
@@ -1666,14 +1453,17 @@ def _merge_groq_candidate_sets(
                 int(incoming.get("genius_hits") or 1),
             )
 
-            current["confidence"] = None
-            current["score"] = None
-            current["search_rank_score"] = max(
-                current.get("search_rank_score") or 0.0,
-                incoming.get("search_rank_score") or 0.0)
+            # If Turbo and full V3 independently point to the same song, that
+            # agreement is more meaningful than either pass alone.
+            consensus_score = min(
+                0.90,
+                max(current_score, incoming_score) + 0.05,
+            )
+            current["confidence"] = consensus_score
+            current["score"] = consensus_score
 
     results = list(merged.values())
-    results.sort(key=lambda c: c.get("search_rank_score") or 0.0, reverse=True)
+    results.sort(key=lambda c: c.get("confidence") or 0.0, reverse=True)
     return results[:5]
 
 
@@ -1696,8 +1486,6 @@ def lyric_fallback_candidates(
         "used_secondary_audio": False,
         "turbo_useful": False,
         "accuracy_useful": False,
-        "transcription_statuses": [],
-        "genius_statuses": [],
     }
 
     if not groq_client or not GENIUS_ACCESS_TOKEN:
@@ -1712,7 +1500,6 @@ def lyric_fallback_candidates(
         GROQ_TURBO_MODEL,
     )
     meta["attempted_models"].append(GROQ_TURBO_MODEL)
-    meta["transcription_statuses"].append(turbo_result["status"])
 
     if turbo_result["status"] == "rate_limited":
         meta["rate_limited_models"].append(GROQ_TURBO_MODEL)
@@ -1723,7 +1510,6 @@ def lyric_fallback_candidates(
             turbo_candidates = genius_candidates_from_lyrics(
                 turbo_text,
                 language,
-                diagnostics=meta,
             )
 
     if _lyric_candidates_are_strong(turbo_candidates):
@@ -1739,14 +1525,13 @@ def lyric_fallback_candidates(
         accuracy_audio_path = secondary_audio_path
         meta["used_secondary_audio"] = True
 
-    if GROQ_ACCURACY_MODEL and GROQ_ACCURACY_MODEL != GROQ_TURBO_MODEL and remaining_budget() >= 8:
+    if GROQ_ACCURACY_MODEL and GROQ_ACCURACY_MODEL != GROQ_TURBO_MODEL:
         accuracy_result = transcribe_with_groq(
             accuracy_audio_path,
             language,
             GROQ_ACCURACY_MODEL,
         )
         meta["attempted_models"].append(GROQ_ACCURACY_MODEL)
-        meta["transcription_statuses"].append(accuracy_result["status"])
 
         if accuracy_result["status"] == "rate_limited":
             meta["rate_limited_models"].append(GROQ_ACCURACY_MODEL)
@@ -1757,7 +1542,6 @@ def lyric_fallback_candidates(
                 accuracy_candidates = genius_candidates_from_lyrics(
                     accuracy_text,
                     language,
-                    diagnostics=meta,
                 )
 
     attempted = set(meta["attempted_models"])
@@ -1802,7 +1586,7 @@ def get_spotify_access_token() -> Optional[str]:
                 "https://accounts.spotify.com/api/token",
                 auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
                 data={"grant_type": "client_credentials"},
-                timeout=provider_timeout(2.5, 5),
+                timeout=(2.5, 5),
             )
             if response.status_code != 200:
                 print(f"[SPOTIFY AUTH] HTTP {response.status_code}")
@@ -1880,7 +1664,7 @@ def spotify_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
             "https://api.spotify.com/v1/search",
             params={"q": query, "type": "track", "limit": 10, "market": market},
             headers={"Authorization": f"Bearer {token}"},
-            timeout=provider_timeout(2.5, 5),
+            timeout=(2.5, 5),
         )
         if response.status_code != 200:
             return {
@@ -1940,7 +1724,7 @@ def apple_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
         response = requests.get(
             "https://itunes.apple.com/search",
             params={"term": query, "entity": "song", "limit": 12, "country": country},
-            timeout=provider_timeout(2.5, 5),
+            timeout=(2.5, 5),
         )
         if response.status_code != 200:
             return {}
@@ -1998,172 +1782,6 @@ def apple_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
         "catalog_query_title": base_title,
     }
 
-
-@lru_cache(maxsize=256)
-def _spotify_title_only_candidates(title: str, language: str) -> List[Dict[str, Any]]:
-    """Exact-title canonical Spotify candidates for vocal disambiguation."""
-    token = get_spotify_access_token()
-    base_title = strip_version_descriptors(title)
-    if not token or not base_title:
-        return []
-    market = LANGUAGE_TO_MARKET.get(language, LANGUAGE_TO_MARKET["en"])["spotify"]
-    try:
-        response = requests.get(
-            "https://api.spotify.com/v1/search",
-            params={"q": base_title, "type": "track", "limit": 20, "market": market},
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=provider_timeout(2.5, 5),
-        )
-        if response.status_code != 200:
-            return []
-        tracks = response.json().get("tracks", {}).get("items", [])
-    except Exception as exc:
-        print(f"[SPOTIFY TITLE-ONLY ERROR] {type(exc).__name__}")
-        return []
-
-    results: List[Dict[str, Any]] = []
-    for rank, track in enumerate(tracks):
-        track_title = str(track.get("name") or "").strip()
-        artists = track.get("artists") or []
-        track_artist = sanitize_artist_name(
-            (artists[0] or {}).get("name") if artists else ""
-        )
-        if not track_title or not track_artist:
-            continue
-        title_score = _same_song_base_title(track_title, base_title)
-        if title_score < 0.97:
-            continue
-        if version_kind(track_title, track_artist) != "canonical":
-            continue
-        track_id = str(track.get("id") or "").strip()
-        url = str((track.get("external_urls") or {}).get("spotify") or "")
-        if not url and track_id:
-            url = f"https://open.spotify.com/track/{track_id}"
-        album = track.get("album") or {}
-        results.append({
-            "title": track_title,
-            "artist": track_artist,
-            "spotify_url": url,
-            "spotify_popularity": int(track.get("popularity") or 0),
-            "spotify_title_rank": rank,
-            "spotify_title_score": round(title_score, 4),
-            "release_date": str(album.get("release_date") or ""),
-        })
-    return results
-
-
-@lru_cache(maxsize=256)
-def _apple_title_only_candidates(title: str, language: str) -> List[Dict[str, Any]]:
-    """Exact-title canonical Apple catalog candidates for cross-checking."""
-    base_title = strip_version_descriptors(title)
-    if not base_title:
-        return []
-    country = LANGUAGE_TO_MARKET.get(language, LANGUAGE_TO_MARKET["en"])["apple"]
-    try:
-        response = requests.get(
-            "https://itunes.apple.com/search",
-            params={"term": base_title, "entity": "song", "limit": 25, "country": country},
-            timeout=provider_timeout(2.5, 5),
-        )
-        if response.status_code != 200:
-            return []
-        items = response.json().get("results", [])
-    except Exception as exc:
-        print(f"[APPLE TITLE-ONLY ERROR] {type(exc).__name__}")
-        return []
-
-    results: List[Dict[str, Any]] = []
-    for rank, item in enumerate(items):
-        track_title = str(item.get("trackName") or "").strip()
-        track_artist = sanitize_artist_name(item.get("artistName"))
-        if not track_title or not track_artist:
-            continue
-        title_score = _same_song_base_title(track_title, base_title)
-        if title_score < 0.97:
-            continue
-        if version_kind(track_title, track_artist) != "canonical":
-            continue
-        artwork = str(item.get("artworkUrl100") or "")
-        if artwork:
-            artwork = artwork.replace("100x100bb", "600x600bb")
-        results.append({
-            "title": track_title,
-            "artist": track_artist,
-            "apple_music_url": str(item.get("trackViewUrl") or ""),
-            "cover_url": artwork,
-            "genre": str(item.get("primaryGenreName") or ""),
-            "apple_title_rank": rank,
-            "apple_title_score": round(title_score, 4),
-            "release_date": str(item.get("releaseDate") or ""),
-        })
-    return results
-
-
-def title_only_catalog_consensus(title: str, language: str) -> Dict[str, Any]:
-    """Return a canonical exact-title identity only when Spotify + Apple agree.
-
-    This is intentionally stricter than ordinary enrichment.  It is used to repair
-    corrupted artist metadata and to disambiguate singing/humming, where the user
-    normally wants the canonical recording rather than an obscure cover.
-    """
-    if not title:
-        return {}
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        spotify_future = submit_recognition_work(executor, _spotify_title_only_candidates, title, language)
-        apple_future = submit_recognition_work(executor, _apple_title_only_candidates, title, language)
-        spotify_candidates = spotify_future.result()
-        apple_candidates = apple_future.result()
-
-    agreements: List[Dict[str, Any]] = []
-    for spotify in spotify_candidates:
-        s_artist = str(spotify.get("artist") or "")
-        s_title = str(spotify.get("title") or "")
-        best_apple: Optional[Dict[str, Any]] = None
-        best_artist_score = 0.0
-        for apple in apple_candidates:
-            a_artist = str(apple.get("artist") or "")
-            a_title = str(apple.get("title") or "")
-            if _same_song_base_title(s_title, a_title) < 0.98:
-                continue
-            artist_score = _artist_similarity(s_artist, a_artist)
-            if artist_score >= 0.90 and artist_score > best_artist_score:
-                best_artist_score = artist_score
-                best_apple = apple
-        if best_apple is None:
-            continue
-
-        popularity = int(spotify.get("spotify_popularity") or 0)
-        spotify_rank = int(spotify.get("spotify_title_rank") or 0)
-        apple_rank = int(best_apple.get("apple_title_rank") or 0)
-        # Popularity is useful for distinguishing an established canonical track
-        # from an obscure same-title cover, but cross-catalog rank agreement also
-        # matters so popularity never acts alone.
-        consensus_score = (
-            popularity
-            + max(0, 12 - spotify_rank)
-            + max(0, 10 - apple_rank)
-        )
-        merged = dict(spotify)
-        merged.update({
-            "apple_music_url": best_apple.get("apple_music_url", ""),
-            "cover_url": best_apple.get("cover_url", ""),
-            "genre": best_apple.get("genre", ""),
-            "apple_title_rank": apple_rank,
-            "catalog_artist_agreement": round(best_artist_score, 4),
-            "catalog_consensus_score": consensus_score,
-        })
-        agreements.append(merged)
-
-    if not agreements:
-        return {}
-    agreements.sort(
-        key=lambda item: (
-            int(item.get("catalog_consensus_score") or 0),
-            int(item.get("spotify_popularity") or 0),
-        ),
-        reverse=True,
-    )
-    return agreements[0]
 
 
 def _playback_artist_matches(recognized_artist: str, catalog_artists: List[str]) -> bool:
@@ -2262,7 +1880,7 @@ def spotify_direct_canonical_lookup(
                 "https://api.spotify.com/v1/search",
                 params={"q": query, "type": "track", "limit": 10, "market": market},
                 headers={"Authorization": f"Bearer {token}"},
-                timeout=provider_timeout(2.5, 5),
+                timeout=(2.5, 5),
             )
             if response.status_code != 200:
                 body = (response.text or "").replace("\n", " ")[:500]
@@ -2350,7 +1968,7 @@ def apple_direct_canonical_lookup(
         response = requests.get(
             "https://itunes.apple.com/search",
             params={"term": query, "entity": "song", "limit": 25, "country": country},
-            timeout=provider_timeout(2.5, 5),
+            timeout=(2.5, 5),
         )
         if response.status_code != 200:
             return {}
@@ -2402,10 +2020,10 @@ def attach_direct_canonical_playback_links(
         return
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        spotify_future = submit_recognition_work(executor,
+        spotify_future = executor.submit(
             spotify_direct_canonical_lookup, title, artist, language
         )
-        apple_future = submit_recognition_work(executor,
+        apple_future = executor.submit(
             apple_direct_canonical_lookup, title, artist, language
         )
         spotify = spotify_future.result()
@@ -2728,22 +2346,18 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
                 acr_spotify_url = f"https://open.spotify.com/track/{spotify_id}"
                 enriched["acr_spotify_url"] = acr_spotify_url
 
-    # Search the canonicalized base title in both catalogs. If the provider artist
-    # looks corrupted, let the title drive the lookup so clean catalog metadata
-    # has a chance to repair the artist instead of searching for the garbage text.
-    suspicious_artist = artist_name_is_suspicious(original_artist)
-    catalog_lookup_artist = "" if suspicious_artist else original_artist
+    # Search the canonicalized base title in both catalogs.
     with ThreadPoolExecutor(max_workers=2) as executor:
-        spotify_future = submit_recognition_work(executor,
+        spotify_future = executor.submit(
             spotify_lookup,
             original_title,
-            catalog_lookup_artist,
+            original_artist,
             language,
         )
-        apple_future = submit_recognition_work(executor,
+        apple_future = executor.submit(
             apple_lookup,
             original_title,
-            catalog_lookup_artist,
+            original_artist,
             language,
         )
         spotify = spotify_future.result()
@@ -2756,70 +2370,6 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
     )
     apple_quality = float(apple.get("apple_match_quality") or 0.0)
 
-    # Artist repair / vocal canonicalization uses a separate title-only lookup and
-    # requires Spotify + Apple to agree.  Ambient/fingerprint recognition is never
-    # rewritten merely because another performer is more popular.
-    source_text = str(enriched.get("source") or "").casefold()
-    recognition_type = str(enriched.get("recognition_type") or "").casefold()
-    vocal_or_lyric_result = (
-        recognition_type == "humming"
-        or "groq" in source_text
-        or "genius" in source_text
-        or "lyrics" in source_text
-    )
-    catalog_consensus: Dict[str, Any] = {}
-    if suspicious_artist or (vocal_or_lyric_result and not candidate.get("audio_match_verified")):
-        catalog_consensus = title_only_catalog_consensus(original_title, language)
-
-    if catalog_consensus:
-        consensus_artist = sanitize_artist_name(catalog_consensus.get("artist"))
-        consensus_title = str(catalog_consensus.get("title") or original_title).strip()
-        consensus_popularity = int(catalog_consensus.get("spotify_popularity") or 0)
-        current_popularity = int(spotify.get("spotify_popularity") or 0)
-        current_artist_matches = bool(
-            original_artist
-            and consensus_artist
-            and _artist_similarity(original_artist, consensus_artist) >= 0.82
-        )
-
-        repair_corrupt_artist = bool(
-            suspicious_artist
-            and consensus_artist
-            and _same_song_base_title(consensus_title, original_title) >= 0.98
-        )
-        prefer_vocal_canonical = bool(
-            vocal_or_lyric_result
-            and consensus_artist
-            and not current_artist_matches
-            and consensus_popularity >= 50
-            and consensus_popularity >= current_popularity + 22
-            and _same_song_base_title(consensus_title, original_title) >= 0.98
-        )
-
-        if repair_corrupt_artist or prefer_vocal_canonical:
-            enriched["title"] = consensus_title or original_title
-            enriched["artist"] = consensus_artist or original_artist
-            original_artist = enriched["artist"]
-            if catalog_consensus.get("spotify_url"):
-                enriched["spotify_url"] = catalog_consensus["spotify_url"]
-            if catalog_consensus.get("apple_music_url"):
-                enriched["apple_music_url"] = catalog_consensus["apple_music_url"]
-            if catalog_consensus.get("cover_url"):
-                enriched["cover_url"] = catalog_consensus["cover_url"]
-            if catalog_consensus.get("genre"):
-                enriched["genre"] = catalog_consensus["genre"]
-            enriched["artist_repaired_from_catalog"] = repair_corrupt_artist
-            enriched["vocal_canonicalized_from_catalog"] = prefer_vocal_canonical
-            enriched["catalog_consensus_artist"] = consensus_artist
-            enriched["catalog_consensus_popularity"] = consensus_popularity
-            print(
-                "[CATALOG IDENTITY REPAIR] "
-                f"corrupt_artist={repair_corrupt_artist} "
-                f"vocal_canonical={prefer_vocal_canonical} "
-                f"title={_song_identity_title(consensus_title)!r} "
-                f"artist={consensus_artist!r}"
-            )
-
     if spotify.get("spotify_popularity") is not None:
         enriched["spotify_popularity"] = int(spotify.get("spotify_popularity") or 0)
     if spotify.get("spotify_match_quality") is not None:
@@ -2829,35 +2379,6 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
 
     # Canonicalization guard: require a strong catalog match and strong base-title
     # + artist agreement before replacing an identified alternate release.
-    # If title-only consensus repaired the identity, refresh the lookup reference
-    # values so later guards do not restore the corrupted/cover artist.
-    if enriched.get("artist_repaired_from_catalog") or enriched.get("vocal_canonicalized_from_catalog"):
-        repaired_title = str(enriched.get("title") or original_title).strip()
-        repaired_artist = sanitize_artist_name(enriched.get("artist"))
-        if repaired_title:
-            original_title = repaired_title
-        if repaired_artist:
-            original_artist = repaired_artist
-        original_kind = version_kind(original_title, original_artist)
-        # Refresh normal title+artist catalog lookups for the repaired identity.
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            spotify_future = submit_recognition_work(executor, spotify_lookup, original_title, original_artist, language)
-            apple_future = submit_recognition_work(executor, apple_lookup, original_title, original_artist, language)
-            spotify = spotify_future.result()
-            apple = apple_future.result()
-        spotify_quality = float(spotify.get("spotify_match_quality") or 0.0)
-        spotify_popularity = max(
-            0.0,
-            min(float(spotify.get("spotify_popularity") or 0) / 100.0, 1.0),
-        )
-        apple_quality = float(apple.get("apple_match_quality") or 0.0)
-        if spotify.get("spotify_popularity") is not None:
-            enriched["spotify_popularity"] = int(spotify.get("spotify_popularity") or 0)
-        if spotify.get("spotify_match_quality") is not None:
-            enriched["spotify_match_quality"] = spotify_quality
-        if apple.get("apple_match_quality") is not None:
-            enriched["apple_match_quality"] = apple_quality
-
     spotify_title = str(spotify.get("title") or "")
     spotify_artist = sanitize_artist_name(spotify.get("artist"))
     spotify_same_work = (
@@ -2955,9 +2476,6 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
     if traditional_fallback:
         final_artist = traditional_fallback
 
-    if artist_name_is_suspicious(final_artist):
-        final_artist = ""
-
     if not final_artist:
         catalog_artist_options = [
             (
@@ -3037,7 +2555,7 @@ def enrich_candidates(candidates: List[Dict[str, Any]], language: str) -> List[D
     enriched_by_index: Dict[int, Dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(3, len(candidates))) as executor:
         future_to_index = {
-            submit_recognition_work(executor, enrich_candidate, candidate, language): index
+            executor.submit(enrich_candidate, candidate, language): index
             for index, candidate in enumerate(candidates)
         }
         for future in as_completed(future_to_index):
@@ -3068,9 +2586,6 @@ def merge_candidates(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             incoming = dict(candidate)
             incoming_source = str(incoming.get("source") or "unknown")
             incoming_family = _source_family(incoming_source)
-            if incoming_family != "acrcloud":
-                incoming["confidence"] = None
-                incoming["score"] = None
 
             best_match: Optional[Dict[str, Any]] = None
             best_strength = 0.0
@@ -3082,7 +2597,7 @@ def merge_candidates(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
             if best_match is None or best_strength <= 0.0:
                 incoming["evidence_sources"] = [incoming_family]
-                incoming["evidence_count"] = int(incoming_family == "acrcloud")
+                incoming["evidence_count"] = 1
                 merged.append(incoming)
                 continue
 
@@ -3095,13 +2610,26 @@ def merge_candidates(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
             current_score = float(current.get("confidence") or 0.0)
             incoming_score = float(incoming.get("confidence") or 0.0)
+            best_score = max(current_score, incoming_score)
+
+            # Independent provider agreement (melody + lyric) is the strongest
+            # signal. Same-family duplicate evidence still earns a smaller boost.
             cross_provider = len(sources) > before_source_count
-            # Catalog hits/model agreement cannot raise the measured audio score.
-            has_audio = "acrcloud" in sources
-            current["confidence"] = round(max(current_score, incoming_score), 4) if has_audio else None
+            agreement_boost = 0.075 if cross_provider else 0.018
+
+            # ACR multipass votes are already reflected in its confidence. Keep
+            # them visible as evidence rather than double-counting the full bonus.
+            if (
+                incoming_family == "acrcloud"
+                and int(incoming.get("acr_pass_votes") or 1) >= 2
+            ):
+                agreement_boost += 0.012
+
+            fused_score = min(0.99, best_score + agreement_boost)
+            current["confidence"] = round(fused_score, 4)
             current["score"] = current["confidence"]
             current["evidence_sources"] = sorted(sources)
-            current["evidence_count"] = int(has_audio)
+            current["evidence_count"] = len(sources)
 
             if cross_provider and incoming_source not in current_source:
                 current["source"] = f"{current_source}+{incoming_source}"
@@ -3182,8 +2710,8 @@ def merge_candidates(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def read_root() -> Dict[str, Any]:
     return {
         "status": "Reczt recognition backend online",
-        "version": "3.4",
-        "pipeline": "Measured ACRCloud audio evidence + consistent top-ranked crops + canonical playback lookup",
+        "version": "3.1",
+        "pipeline": "ACRCloud multi-pass consensus + Groq/Genius cross-check + strict canonical-release selection + Spotify + Apple Music",
     }
 
 
@@ -3192,13 +2720,7 @@ def health_check() -> Dict[str, Any]:
     # Never expose secret values. This is intentionally only a configured/not
     # configured diagnostic so you can verify Render environment variables.
     return {
-        "status": "ok" if acrcloud_configured() else "degraded",
-        "pipeline_version": "3.4",
-        "match_policy": "audio_evidence_required",
-        "lyric_only_matches_enabled": False,
-        "request_budget_seconds": RECOGNITION_BUDGET_SECONDS,
-        "recognition_modes": {"melody": acrcloud_configured(), "lyrics": False},
-        "lyric_search_configured": bool(groq_client and GENIUS_ACCESS_TOKEN),
+        "status": "ok",
         "services": {
             "acrcloud": acrcloud_configured(),
             "groq": bool(GROQ_API_KEY),
@@ -3224,15 +2746,12 @@ def recognize_audio(
     auto_play_requested = parse_bool(auto_play)
     background_queue_requested = parse_bool(background_queue)
 
-    if not acrcloud_configured():
+    if not acrcloud_configured() and not (groq_client and GENIUS_ACCESS_TOKEN):
         raise HTTPException(
             status_code=503,
-            detail="Audio recognition is not configured on the server. Lyric search alone cannot verify songs.",
+            detail="Recognition services are not configured on the server.",
         )
 
-    request_id = uuid.uuid4().hex
-    started = time.monotonic()
-    budget_token = _request_deadline.set(started + RECOGNITION_BUDGET_SECONDS)
     with tempfile.TemporaryDirectory(prefix="reczt_") as temp_dir:
         raw_path = os.path.join(temp_dir, "raw.wav")
         processed_path = os.path.join(temp_dir, "processed.wav")
@@ -3242,11 +2761,7 @@ def recognize_audio(
                 shutil.copyfileobj(file.file, buffer)
 
             if not os.path.exists(raw_path) or os.path.getsize(raw_path) == 0:
-                return {"success": False, "reason": "invalid_audio", "message": "Empty audio upload.", "retryable": False}
-
-            if wav_has_signal(raw_path) is False:
-                return {"success": False, "reason": "no_audio_signal", "retryable": True,
-                    "request_id": request_id, "message": "No audio signal was recorded."}
+                return {"success": False, "message": "Empty audio upload."}
 
             # Preserve melody. Server preprocessing is deliberately limited to
             # silence trimming; recognition then compares full/raw/windowed views.
@@ -3257,48 +2772,137 @@ def recognize_audio(
                 processed_path,
                 temp_dir,
                 environment,
-                background_queue=background_queue_requested,
             )
 
-            confirmed, audio_meta = confirmed_audio_match(
-                acr_candidates, environment, background_queue_requested)
-            print(f"[RECOGNITION DECISION] request_id={request_id} kind={acr_kind} "
-                  f"gate={audio_meta['audio_gate']} score={audio_meta.get('audio_confidence', 0):.3f} "
-                  f"margin={audio_meta.get('audio_runner_up_margin', 0):.3f} "
-                  f"top_votes={audio_meta.get('audio_top_votes', 0)}")
+            lyric_candidates: List[Dict[str, Any]] = []
+            groq_meta: Dict[str, Any] = {
+                "attempted_models": [],
+                "rate_limited_models": [],
+                "all_models_rate_limited": False,
+                "used_secondary_audio": False,
+            }
 
-            if confirmed is None:
-                statuses = list(acr_meta.get("provider_statuses") or [])
-                timed_out = remaining_budget() < 0.25
-                limited = "quota_exceeded" in statuses
-                failed = any(status in {"authentication_error", "provider_error", "timeout", "error", "unavailable"} for status in statuses)
-                reason = "recognition_timeout" if timed_out else "provider_rate_limited" if limited else "provider_unavailable" if failed else "low_confidence" if acr_candidates else "no_match"
-                return {"success": False, "reason": reason, "retryable": True,
-                    "request_id": request_id, "results": [],
-                    "message": "No confirmed audio match was found.",
-                    "recognition_meta": {"pipeline_version": "3.4", **audio_meta,
-                        "acr_statuses": list(acr_meta.get("provider_statuses") or []),
-                        "duration_ms": round((time.monotonic() - started) * 1000)}}
+            acr_decisive = acr_result_is_decisive(
+                acr_kind,
+                acr_candidates,
+                environment,
+            )
 
-            # Only confirmed audio enters catalog lookup. Returning speculative
-            # search choices as success is unsafe for existing app installations.
-            results = enrich_candidates([confirmed], language)
-            results = [item for item in results if _candidate_match_strength(confirmed, item) > 0.0]
-            for item in results:
-                item.update(confidence=confirmed["confidence"], score=confirmed["confidence"],
-                            audio_confidence=confirmed["confidence"], audio_match_verified=True)
-            if not results:
+            # Cross-check all but genuinely strong, repeated ACR consensus.
+            # This keeps the common path fast while using lyric evidence when it
+            # can materially resolve a close or one-off melodic guess.
+            top_acr_votes = (
+                int(acr_candidates[0].get("acr_pass_votes") or 1)
+                if acr_candidates
+                else 0
+            )
+            top_acr_confidence = (
+                float(acr_candidates[0].get("confidence") or 0.0)
+                if acr_candidates
+                else 0.0
+            )
+            should_crosscheck_lyrics = (
+                not acr_decisive
+                or top_acr_votes < 2
+                or top_acr_confidence < 0.88
+            )
+
+            if should_crosscheck_lyrics:
+                lyric_candidates, groq_meta = lyric_fallback_candidates(
+                    processed_path,
+                    language,
+                    secondary_audio_path=raw_path,
+                )
+
+            combined = merge_candidates(acr_candidates, lyric_candidates)
+
+            if not combined:
+                if groq_meta.get("all_models_rate_limited"):
+                    raise HTTPException(
+                        status_code=429,
+                        detail=(
+                            "Recognition is temporarily rate-limited. "
+                            "Please retry shortly."
+                        ),
+                    )
+
                 return {
-                    "success": False, "reason": "low_confidence", "results": [],
-                    "request_id": request_id, "retryable": True,
-                    "recognition_meta": {"pipeline_version": "3.4",
-                        "audio_gate": "catalog_changed_recognized_identity"},
+                    "success": False,
+                    "message": (
+                        "Could not confidently recognize this song. "
+                        "Try singing a clear 8–12 second melodic or lyric section."
+                    ),
+                    "retryable": True,
                 }
 
-            # Catalog metadata may format the supported recording, not choose a
-            # different song or performer. Playback availability is not evidence.
-            for playback_candidate in results:
-                attach_direct_canonical_playback_links(playback_candidate, language)
+            # Enrich enough choices for robust ranking, but cap catalog traffic.
+            results = enrich_candidates(combined[:5], language)
+            results.sort(
+                key=lambda c: (
+                    c.get("selection_score")
+                    if c.get("selection_score") is not None
+                    else (c.get("confidence") or 0.0)
+                ),
+                reverse=True,
+            )
+
+            # If a clean canonical candidate and an alternate version represent
+            # the same song/artist, prefer the clean release whenever it is even
+            # reasonably close. The heavier selection-score penalty usually does
+            # this already; this guard makes the policy explicit and deterministic.
+            if len(results) > 1:
+                first = results[0]
+                first_kind = str(first.get("version_kind") or version_kind(
+                    str(first.get("title") or ""),
+                    str(first.get("artist") or ""),
+                ))
+                if first_kind != "canonical":
+                    first_score = float(first.get("selection_score") or 0.0)
+                    for idx, candidate in enumerate(results[1:], start=1):
+                        candidate_kind = str(candidate.get("version_kind") or version_kind(
+                            str(candidate.get("title") or ""),
+                            str(candidate.get("artist") or ""),
+                        ))
+                        if candidate_kind != "canonical":
+                            continue
+                        same_title = _same_song_base_title(
+                            str(first.get("title") or ""),
+                            str(candidate.get("title") or ""),
+                        ) >= 0.94
+                        same_artist = (
+                            not str(first.get("artist") or "")
+                            or not str(candidate.get("artist") or "")
+                            or _artist_similarity(
+                                str(first.get("artist") or ""),
+                                str(candidate.get("artist") or ""),
+                            ) >= 0.72
+                        )
+                        candidate_score = float(candidate.get("selection_score") or 0.0)
+                        if same_title and same_artist and candidate_score >= first_score - 0.16:
+                            results.insert(0, results.pop(idx))
+                            break
+
+            if not results:
+                return {
+                    "success": False,
+                    "message": "No usable recognition candidates remained.",
+                    "retryable": True,
+                }
+
+            # If lyric/Genius produced multiple close same-title performers and
+            # none has ACR fingerprint evidence, prefer the candidate with the
+            # materially stronger canonical catalog signal. This is the narrow
+            # cover-vs-original refinement; it does not alter any confidence.
+            results = prefer_canonical_lyric_same_title_result(results)
+
+            # Recognition/ranking is finished. Rebuild playback links from each
+            # candidate's final title + artist. This does not change confidence,
+            # ranking, thresholds, ACR/Groq/Genius evidence, or result order.
+            for playback_candidate in results[:3]:
+                attach_direct_canonical_playback_links(
+                    playback_candidate,
+                    language,
+                )
 
             top = results[0]
             top_selection = float(
@@ -3335,7 +2939,7 @@ def recognize_audio(
                 )
                 if not derivative_can_be_shown_manually:
                     return {
-                        "success": False, "reason": "low_confidence",
+                        "success": False,
                         "message": (
                             "Reczt found only an alternate/remix version and could "
                             "not safely confirm the original recording. Try singing "
@@ -3344,20 +2948,115 @@ def recognize_audio(
                         "retryable": True,
                     }
 
-            # Older clients interpret success/results as recognized songs. Only
-            # the supported audio identity is returned, never speculative choices.
-            client_results = [top]
+            second_selection: Optional[float] = None
+            if len(results) > 1:
+                second = results[1]
+                second_selection = float(
+                    second.get("selection_score")
+                    if second.get("selection_score") is not None
+                    else (second.get("confidence") or 0.0)
+                )
+
+            if background_queue_requested:
+                environment_floor = {
+                    "quiet": 0.54,
+                    "loud": 0.57,
+                    "outdoors": 0.59,
+                }.get(environment, 0.59)
+
+                # Independent agreement lets a queued result clear the floor with
+                # slightly less raw provider confidence, but unattended matching
+                # remains deliberately conservative.
+                if evidence_count >= 2 or acr_votes >= 2:
+                    environment_floor -= 0.025
+
+                background_is_ambiguous = (
+                    second_selection is not None
+                    and second_selection >= 0.31
+                    and top_selection < 0.84
+                    and (top_selection - second_selection) < 0.11
+                )
+
+                if (
+                    top_raw_confidence < 0.46
+                    or top_selection < environment_floor
+                    or background_is_ambiguous
+                ):
+                    return {
+                        "success": False,
+                        "message": (
+                            "Queued recording is not yet strong enough for "
+                            "unattended recognition."
+                        ),
+                        "retryable": True,
+                        "background_queue": True,
+                    }
+            else:
+                # Avoid the worst user experience: confidently auto-playing one
+                # weak, unsupported guess. If there are two plausible choices,
+                # return them so Flutter can ask "first or second" / show Top Guesses.
+                base_floor = {
+                    "quiet": 0.37 if auto_play_requested else 0.32,
+                    "loud": 0.40 if auto_play_requested else 0.34,
+                    "outdoors": 0.42 if auto_play_requested else 0.36,
+                }.get(environment, 0.40)
+
+                if evidence_count >= 2 or acr_votes >= 2:
+                    base_floor -= 0.035
+
+                has_plausible_alternative = (
+                    second_selection is not None and second_selection >= 0.28
+                )
+
+                if top_selection < base_floor and not has_plausible_alternative:
+                    return {
+                        "success": False,
+                        "message": (
+                            "Recognition confidence was too low. Try the same "
+                            "melody again a little more clearly."
+                        ),
+                        "retryable": True,
+                    }
+
+            # Auto Play should speak "first or second" only when the secondary
+            # candidate is itself playable as a verified canonical track. The top
+            # recognized result is never removed, and no score/order is changed.
+            client_results = results
+            if auto_play_requested and results:
+                # Every candidate offered to the hands-free chooser must be
+                # independently playable. If at least one verified direct link
+                # exists, omit unverified choices rather than asking the user to
+                # select a song that cannot then Auto Play. If none can be
+                # verified, preserve the top recognition result for display.
+                # Collapse close same-title alternatives before requiring a
+                # verified playback URL. This lets a candidate from the expanded
+                # enrichment pool win the same-title tiebreak even if it was not
+                # initially in the top three playback-link lookups.
+                collapsed_results = collapse_same_title_autoplay_choices(results)
+
+                # Resolve playback for the actual choices we may return. Existing
+                # top-three resolutions are reused; only a newly promoted choice
+                # needs an additional lookup.
+                for candidate in collapsed_results[:3]:
+                    if not candidate.get("playback_link_verified"):
+                        attach_direct_canonical_playback_links(candidate, language)
+
+                verified_results = [
+                    candidate
+                    for candidate in collapsed_results
+                    if candidate.get("playback_link_verified")
+                ]
+                client_results = verified_results or [collapsed_results[0]]
+
             # Backward-compatible top-level fields plus a scored candidate list.
             # recognition_meta intentionally contains no transcript/audio content.
             response: Dict[str, Any] = {
                 "success": True,
-                "request_id": request_id,
                 "title": top.get("title", ""),
                 "artist": top.get("artist", ""),
                 "spotify_url": top.get("spotify_url", ""),
                 "apple_music_url": top.get("apple_music_url", ""),
                 "confidence": top.get("confidence"),
-                "audio_match_verified": True,
                 "selection_score": top.get("selection_score"),
                 "genre": top.get("genre", ""),
                 "cover_url": top.get("cover_url", ""),
@@ -3365,21 +3064,21 @@ def recognize_audio(
                 "recognition_type": top.get("recognition_type", acr_kind),
                 "results": client_results[:3],
                 "recognition_meta": {
-                    "pipeline_version": "3.4",
+                    "pipeline_version": "3.1",
                     "environment": environment,
-                    **audio_meta,
-                    "duration_ms": round((time.monotonic() - started) * 1000),
-                    "acr_statuses": acr_meta.get("provider_statuses", []),
                     "acr_passes_attempted": acr_meta.get("passes_attempted", 0),
                     "acr_passes_with_candidates": acr_meta.get(
                         "passes_with_candidates",
                         0,
                     ),
                     "acr_top_votes": acr_meta.get("top_votes", 0),
-                    "lyric_crosscheck_used": False,
-                    "lyric_search_matches_allowed": False,
-                    "groq_models_attempted": 0,
-                    "groq_secondary_audio_used": False,
+                    "lyric_crosscheck_used": should_crosscheck_lyrics,
+                    "groq_models_attempted": len(
+                        groq_meta.get("attempted_models") or []
+                    ),
+                    "groq_secondary_audio_used": bool(
+                        groq_meta.get("used_secondary_audio")
+                    ),
                     "vocal_isolation_requested": vocal_isolation_requested,
                 },
             }
@@ -3393,5 +3092,4 @@ def recognize_audio(
                 status_code=500,
                 detail="Recognition server error",
             ) from exc
-        finally:
-            _request_deadline.reset(budget_token)
+
