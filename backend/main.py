@@ -13,7 +13,10 @@ import wave
 from array import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
-from functools import lru_cache
+from functools import wraps
+from collections import OrderedDict
+from copy import deepcopy
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -37,7 +40,8 @@ GROQ_ACCURACY_MODEL = os.getenv("GROQ_ACCURACY_MODEL", "whisper-large-v3").strip
 GROQ_RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = float(
     os.getenv("GROQ_RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS", "5")
 )
-groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+GROQ_TIMEOUT_SECONDS = float(os.getenv("GROQ_TIMEOUT_SECONDS", "10"))
+groq_client = Groq(api_key=GROQ_API_KEY, timeout=GROQ_TIMEOUT_SECONDS, max_retries=0) if GROQ_API_KEY else None
 
 # A 429 on one Whisper model should not make Reczt repeatedly hammer that same
 # model while its quota is still cooling down. The other Whisper model can still
@@ -150,6 +154,26 @@ BLOCKED_VERSION_PHRASES = (
     "8d audio",
 )
 
+# Balanced policy: keep obvious karaoke/tribute/imitation products hard-blocked,
+# but let ordinary covers/remakes survive as recognition evidence. They can then
+# be canonicalized to the original when catalog evidence is strong.
+HARD_BLOCKED_VERSION_PHRASES = tuple(
+    phrase for phrase in BLOCKED_VERSION_PHRASES
+    if "cover" not in phrase and phrase not in {"originally performed by"}
+)
+
+SOFT_COVER_PHRASES = (
+    "instrumental cover",
+    "cover version",
+    "acoustic cover",
+    "piano cover",
+    "guitar cover",
+    "orchestral cover",
+    "cover by",
+    "originally performed by",
+)
+
+
 # These are not hard-blocked because a major artist can legitimately release an
 # official remix or alternate version. They are, however, strongly disfavored.
 STRONG_DERIVATIVE_PHRASES = (
@@ -210,7 +234,7 @@ _VERSION_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
-app = FastAPI(title="Reczt Song Recognition Engine", version="3.1")
+app = FastAPI(title="Reczt Song Recognition Engine", version="3.3")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
@@ -260,8 +284,56 @@ def normalize_score(value: Any, default: Optional[float] = None) -> Optional[flo
     return max(0.0, min(score, 1.0))
 
 
+def positive_cache(maxsize: int, ttl: float = 600.0):
+    """Thread-safe bounded TTL cache; never retain empty/failed searches."""
+    def decorate(fn):
+        cache = OrderedDict()
+        lock = threading.Lock()
+        @wraps(fn)
+        def wrapped(*args):
+            now = time.monotonic()
+            with lock:
+                entry = cache.get(args)
+                if entry and entry[0] > now:
+                    cache.move_to_end(args)
+                    return deepcopy(entry[1])
+                cache.pop(args, None)
+            result = fn(*args)
+            if result and (not isinstance(result, dict) or result.get("title")):
+                with lock:
+                    cache[args] = (time.monotonic() + ttl, deepcopy(result))
+                    cache.move_to_end(args)
+                    while len(cache) > maxsize:
+                        cache.popitem(last=False)
+            return result
+        return wrapped
+    return decorate
+
+
+# UTF-8 bytes wrongly decoded as Latin-1/Windows-1252, before normalization.
+_MOJIBAKE = re.compile(r"[\u0080-\u009f\ufffd]|[ÃÂÅÐÑ][\u0080-\u00bf]|[ãåæçéè][\u0080-\u00bf\u2010-\u203a]")
+
+
+def repair_metadata(value: Any) -> str:
+    raw = str(value or "")
+    for _ in range(2):
+        if not _MOJIBAKE.search(raw):
+            break
+        for codec in ("latin-1", "cp1252"):
+            try:
+                repaired = raw.encode(codec).decode("utf-8")
+            except UnicodeError:
+                continue
+            if repaired != raw and len(_MOJIBAKE.findall(repaired)) < len(_MOJIBAKE.findall(raw)):
+                raw = repaired
+                break
+        else:
+            break
+    return raw.strip()
+
+
 def clean_text(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value or "").casefold()
+    normalized = unicodedata.normalize("NFKC", repair_metadata(value)).casefold()
     normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
     return re.sub(r"\s+", " ", normalized).strip()
 
@@ -274,10 +346,11 @@ def sanitize_artist_name(value: Any) -> str:
     line-drawing garbage. Preserve real punctuation and all Unicode letters,
     marks, and numbers, but reject values that are mostly non-name symbols.
     """
-    raw = unicodedata.normalize("NFKC", str(value or ""))
-    if not raw:
+    raw = repair_metadata(value)
+    if not raw or _MOJIBAKE.search(raw) or re.search(r"[a-z][ÃÂ][a-z]", raw):
         return ""
 
+    raw = unicodedata.normalize("NFKC", raw)
     cleaned_chars: List[str] = []
     for ch in raw:
         category = unicodedata.category(ch)
@@ -318,10 +391,87 @@ def sanitize_artist_name(value: Any) -> str:
 
     # Common UTF-8/Latin-1 mojibake markers. A single Ñ/Ð can be legitimate;
     # repeated markers are much more likely to be broken catalog text.
-    if sum(cleaned.count(marker) for marker in ("Ã", "Â", "Ð", "Ñ", "�")) >= 2:
-        return ""
 
     return cleaned
+
+
+def artist_name_is_suspicious(value: Any) -> bool:
+    """Return True when an artist string looks corrupted rather than like a name.
+
+    This is intentionally more conservative than ``sanitize_artist_name``.  It
+    preserves legitimate punctuation-heavy artist names (P!nk, AC/DC, will.i.am,
+    Ke$ha, !!!) and non-Latin scripts, while flagging control/mojibake-heavy or
+    mostly-symbol strings so catalog metadata can repair them.
+    """
+    raw = repair_metadata(value)
+    if not raw:
+        return True
+    if raw == "!!!":
+        return False
+
+    # Explicit corruption signals seen in malformed provider metadata.
+    if _MOJIBAKE.search(raw) or re.search(r"[a-z][ÃÂ][a-z]", raw):
+        return True
+    if any(0x2500 <= ord(ch) <= 0x259F for ch in raw):
+        return True
+    if any(unicodedata.category(ch).startswith("C") for ch in raw):
+        return True
+
+    cleaned = sanitize_artist_name(raw)
+    if not cleaned:
+        return True
+
+    visible = [ch for ch in cleaned if not ch.isspace()]
+    if not visible:
+        return True
+    meaningful = [
+        ch for ch in visible
+        if unicodedata.category(ch)[:1] in {"L", "M", "N"}
+    ]
+    punctuation_or_symbols = [
+        ch for ch in visible
+        if unicodedata.category(ch)[:1] in {"P", "S"}
+    ]
+
+    # Normal artist punctuation is fine.  A longer value in which symbols rival
+    # letters/numbers is much more likely to be provider garbage.
+    if len(visible) >= 5:
+        meaningful_ratio = len(meaningful) / len(visible)
+        symbol_ratio = len(punctuation_or_symbols) / len(visible)
+        if meaningful_ratio < 0.40 or symbol_ratio > 0.60:
+            return True
+
+    # Repeated unusual glyph runs are another strong corruption signal.
+    if re.search(r"[^\w\s.'’&+!/$-]{4,}", cleaned, flags=re.UNICODE):
+        return True
+
+    return False
+
+
+def title_name_is_suspicious(value: Any) -> bool:
+    """Flag obviously corrupted display titles without over-policing punctuation."""
+    raw = repair_metadata(value)
+    if not raw:
+        return True
+    if _MOJIBAKE.search(raw) or re.search(r"[a-z][ÃÂ][a-z]", raw):
+        return True
+    if any(0x2500 <= ord(ch) <= 0x259F for ch in raw):
+        return True
+    if any(unicodedata.category(ch).startswith("C") for ch in raw):
+        return True
+
+    visible = [ch for ch in raw if not ch.isspace()]
+    meaningful = [
+        ch for ch in visible
+        if unicodedata.category(ch)[:1] in {"L", "M", "N"}
+    ]
+    if not visible or not meaningful:
+        return True
+    if len(visible) >= 5 and (len(meaningful) / len(visible)) < 0.35:
+        return True
+    if re.search(r"[^\w\s.'’&+!/$()\[\]-]{5,}", raw, flags=re.UNICODE):
+        return True
+    return False
 
 
 def fallback_artist_for_title(title: str) -> str:
@@ -348,22 +498,25 @@ def _combined_version_text(title: str, artist: str = "") -> str:
 
 def version_kind(title: str, artist: str = "") -> str:
     """Classify release/version text for ranking and canonicalization."""
-    title_text = (title or "").casefold().strip()
+    title_text = repair_metadata(title).casefold().strip()
+    # Track-level compilation/medley labels, NOT an ordinary compilation album.
+    if re.search(r"\b(?:medley|megamix|mega mix|mash[ -]?up)\b|^best of (?:19|20)\d{2}\b|^(?:top|greatest) (?:pop |dance )?hits(?: of (?:19|20)\d{2})?$", title_text):
+        return "blocked_cover_or_novelty"
     combined = _combined_version_text(title, artist)
 
     # Tribute/cover branding is often placed in the artist field, so the hard
     # reject scans title + artist. Remix/live descriptors, however, are evaluated
     # on the title only so an artist name cannot accidentally trigger them.
-    if any(phrase in combined for phrase in BLOCKED_VERSION_PHRASES):
+    if any(phrase in combined for phrase in HARD_BLOCKED_VERSION_PHRASES):
         return "blocked_cover_or_novelty"
 
-    if re.search(
+    if any(phrase in combined for phrase in SOFT_COVER_PHRASES) or re.search(
         r"(?:\(|\[|\-|–|—|:)\s*(?:cover|remake)(?:\s+version)?\b|"
         r"\b(?:cover|remake)\s+version\b",
         title_text,
         flags=re.IGNORECASE,
     ):
-        return "blocked_cover_or_novelty"
+        return "cover"
 
     if any(phrase in title_text for phrase in STRONG_DERIVATIVE_PHRASES):
         if re.search(r"\b(?:club|dance|extended|dj|dub|house|techno|festival|vip)\b", title_text):
@@ -372,6 +525,8 @@ def version_kind(title: str, artist: str = "") -> str:
             return "bootleg_or_rework"
         return "novelty_edit"
 
+    if re.search(r"(?:\[|\()\s*mixed\b|\bmixed\s*$", title_text):
+        return "alternate_mix_or_edit"
     if re.search(r"\bremix\b", title_text):
         return "remix"
 
@@ -385,9 +540,9 @@ def version_kind(title: str, artist: str = "") -> str:
     ):
         return "alternate_mix_or_edit"
 
-    if re.search(r"\blive\b", title_text):
+    if re.search(r"(?:[\[(]|\s[-–—:]\s)\s*live\b|\blive (?:at|from|version)\b|\blive\s*$", title_text):
         return "live"
-    if re.search(r"\bacoustic\b", title_text):
+    if re.search(r"(?:[\[(]|\s[-–—:]\s)\s*acoustic\b|\bacoustic version\b|\bacoustic\s*$", title_text):
         return "acoustic"
     if re.search(r"\bdemo\b|\balternate\s+(?:take|version)\b", title_text):
         return "alternate"
@@ -411,6 +566,7 @@ def strip_version_descriptors(title: str) -> str:
         return "" if _VERSION_WORDS_RE.search(content) else content
 
     value = re.sub(r"\([^)]*\)|\[[^\]]*\]", remove_bracketed, value)
+    value = re.sub(r"\s*[\[(]\s*mixed\b[^\])]*[\])]?$", "", value, flags=re.I)
 
     # Remove a trailing release descriptor after a separator, but only when that
     # suffix actually contains a version keyword.
@@ -454,6 +610,10 @@ def version_preference_penalty(
 
     if kind == "blocked_cover_or_novelty":
         return 1.0
+    if kind == "cover":
+        # Prefer a confirmed original, but do not throw away a useful recognition
+        # result just because a provider labels it as a cover.
+        return 0.06 if popularity >= 0.70 else 0.09
     if kind == "club_or_extended_mix":
         return 0.30 if popularity >= 0.75 else 0.36 if popularity >= 0.50 else 0.42
     if kind == "bootleg_or_rework":
@@ -773,21 +933,13 @@ def _candidate_match_strength(
     """
     first_title = str(first.get("title") or "")
     second_title = str(second.get("title") or "")
-    title_score = _same_song_base_title(first_title, second_title)
-    if title_score < 0.90:
+    if not _playback_title_matches(first_title, second_title):
         return 0.0
-
-    first_artist = str(first.get("artist") or "")
-    second_artist = str(second.get("artist") or "")
+    first_artist = str(first.get("artist") or "") or fallback_artist_for_title(first_title)
+    second_artist = str(second.get("artist") or "") or fallback_artist_for_title(second_title)
     if not first_artist or not second_artist:
-        return title_score if title_score >= 0.98 else 0.0
-
-    artist_score = _artist_similarity(first_artist, second_artist)
-    if title_score >= 0.97 and artist_score >= 0.62:
-        return (0.76 * title_score) + (0.24 * artist_score)
-    if title_score >= 0.92 and artist_score >= 0.78:
-        return (0.72 * title_score) + (0.28 * artist_score)
-    return 0.0
+        return 0.0
+    return 1.0 if _playback_artist_matches(first_artist, [second_artist]) else 0.0
 
 # =====================================================================
 # ACRCLOUD
@@ -842,7 +994,7 @@ def recognize_with_acrcloud(audio_path: str) -> Tuple[str, List[Dict[str, Any]]]
         response.raise_for_status()
         payload = response.json()
     except Exception as exc:
-        print(f"[ACRCLOUD ERROR] {exc}")
+        print(f"[ACRCLOUD ERROR] type={type(exc).__name__} status={getattr(getattr(exc, 'response', None), 'status_code', None)}")
         return "error", []
 
     status_code = payload.get("status", {}).get("code", -1)
@@ -850,8 +1002,14 @@ def recognize_with_acrcloud(audio_path: str) -> Tuple[str, List[Dict[str, Any]]]
         print("[ACRCLOUD QUOTA] requests limit exceeded")
         return "quota_exceeded", []
     if status_code != 0:
-        print(f"[ACRCLOUD NO MATCH] status={payload.get('status')}")
-        return "no_match", []
+        print(f"[ACRCLOUD STATUS] code={status_code}")
+        if status_code == 1001:
+            return "no_match", []
+        if status_code in (3001, 3014):
+            return "auth_error", []
+        if status_code == 3015:
+            return "rate_limited", []
+        return "error", []
 
     metadata = payload.get("metadata") or {}
     if metadata.get("humming"):
@@ -865,9 +1023,9 @@ def recognize_with_acrcloud(audio_path: str) -> Tuple[str, List[Dict[str, Any]]]
     for index, item in enumerate(raw_items[:5]):
         if not isinstance(item, dict):
             continue
-        title = str(item.get("title") or item.get("name") or "").strip()
+        title = repair_metadata(item.get("title") or item.get("name"))
         artist = extract_artist(item)
-        if not title or is_unwanted_version(title, artist):
+        if not title or title_name_is_suspicious(title) or is_unwanted_version(title, artist):
             continue
 
         default_score = 0.55 if kind == "humming" else 0.88
@@ -1049,9 +1207,9 @@ def recognize_with_acrcloud_consensus(
             candidate["acr_pass_label"] = label
         pass_results.append((label, kind, candidates))
 
-        if kind == "quota_exceeded":
-            quota_exceeded = True
-            stop_reason = "quota_exceeded"
+        if kind in {"quota_exceeded", "auth_error", "rate_limited", "error"}:
+            quota_exceeded = kind == "quota_exceeded"
+            stop_reason = kind
             break
 
         dominant_kind, aggregated, meta = _aggregate_acr_pass_results(pass_results)
@@ -1060,6 +1218,7 @@ def recognize_with_acrcloud_consensus(
             break
 
     dominant_kind, aggregated, meta = _aggregate_acr_pass_results(pass_results)
+    meta["provider_statuses"] = [kind for _, kind, _ in pass_results]
     meta["quota_exceeded"] = quota_exceeded
     meta["adaptive_stop_reason"] = stop_reason
     print(
@@ -1098,6 +1257,8 @@ def acr_result_is_decisive(
         popularity=0.0,
     )
 
+    if title_name_is_suspicious(top_title) or artist_name_is_suspicious(top_artist):
+        return False
     if top_variant_penalty >= 0.045:
         return False
 
@@ -1265,39 +1426,40 @@ def transcribe_with_groq(
 
 
 def transcript_looks_useful(text: str) -> bool:
-    words = [w for w in re.split(r"\s+", text.strip()) if w]
-    if len(words) < 3:
-        return False
+    # Whisper may return an unsegmented Japanese/Chinese phrase. Do not require
+    # whitespace tokens for scripts in which spaces are not normally used.
     normalized = clean_text(text)
-    if len(normalized) < 10:
+    cjk = re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", normalized)
+    if len(cjk) >= 6 and len(cjk) >= len(normalized.replace(" ", "")) * 0.65:
+        return len(set(cjk)) / len(cjk) >= 0.30
+    words = [w for w in re.split(r"\s+", text.strip()) if w]
+    if len(words) < 2 or len(normalized) < 7:
         return False
-    # Whisper hallucinations on silence often repeat the same short token.
-    unique_ratio = len(set(words)) / max(1, len(words))
-    return unique_ratio >= 0.35
+    normalized_words = [clean_text(w) for w in words if clean_text(w)]
+    unique_ratio = len(set(normalized_words)) / max(1, len(normalized_words))
+    return unique_ratio >= (0.50 if len(words) <= 3 else 0.28)
 
 
 def build_lyric_queries(lyrics: str) -> List[str]:
     words = [w for w in lyrics.strip().split() if w]
     if not words:
         return []
-    if len(words) <= 8:
+    if len(words) == 1 and re.search(r"[\u3040-\u30ff\u3400-\u9fff]", words[0]):
+        # Search a bounded full phrase and distinct snippets without splitting
+        # combining characters or logging any of the transcript.
+        text = words[0]
+        return list(dict.fromkeys([text[:32], text[:12], text[-12:]]))[:4]
+    if len(words) <= 7:
         return [" ".join(words)]
-
-    window = 7
-    starts = [0]
-    if len(words) >= 14:
-        starts.append(max(0, len(words) // 2 - window // 2))
-    if len(words) >= 10:
-        starts.append(max(0, len(words) - window))
-    if len(words) >= 18:
-        starts.append(7)
-
-    queries: List[str] = []
-    for start in starts:
-        query = " ".join(words[start:start + window]).strip()
-        if query and query not in queries:
-            queries.append(query)
-    return queries[:4]
+    # Start with a distinctive longer phrase, then complementary snippets.
+    # A four-query ceiling keeps Genius traffic within the existing budget.
+    window = 6
+    queries = [" ".join(words[:min(11, len(words))]), " ".join(words[-window:])]
+    if len(words) >= 12:
+        middle = max(0, len(words) // 2 - window // 2)
+        queries.append(" ".join(words[middle:middle + window]))
+    queries.append(" ".join(words[:window]))
+    return list(dict.fromkeys(q for q in queries if q))[:4]
 
 
 def genius_candidates_from_lyrics(
@@ -1324,11 +1486,13 @@ def genius_candidates_from_lyrics(
                 timeout=(2.5, 5),
             )
             if response.status_code != 200:
+                print(f"[GENIUS SEARCH] status={response.status_code} index={query_index}")
                 return query_index, []
-            hits = response.json().get("response", {}).get("hits", [])[:5]
+            hits = response.json().get("response", {}).get("hits", [])[:7]
+            print(f"[GENIUS SEARCH] status=200 index={query_index} hits={len(hits)}")
             return query_index, hits if isinstance(hits, list) else []
         except Exception as exc:
-            print(f"[GENIUS ERROR] {exc}")
+            print(f"[GENIUS ERROR] type={type(exc).__name__}")
             return query_index, []
 
     query_results: List[Tuple[int, List[Dict[str, Any]]]] = []
@@ -1342,17 +1506,21 @@ def genius_candidates_from_lyrics(
         for future in as_completed(futures):
             query_results.append(future.result())
 
-    for query_index, hits in query_results:
+    for query_index, hits in sorted(query_results):
+        seen_hits = set()
         for rank, hit in enumerate(hits):
             result = hit.get("result") or {}
-            title = str(result.get("title") or "").strip()
+            title = repair_metadata(result.get("title"))
             artist = sanitize_artist_name(
                 (result.get("primary_artist") or {}).get("name")
             )
-            if not title or is_unwanted_version(title, artist):
+            if not title or title_name_is_suspicious(title) or is_unwanted_version(title, artist):
                 continue
 
             key = str(result.get("id") or candidate_key(title, artist))
+            if key in seen_hits:
+                continue
+            seen_hits.add(key)
             rank_score = 0.66 - (rank * 0.045) - (query_index * 0.015)
             current = aggregated.get(key)
             if current is None:
@@ -1612,22 +1780,23 @@ def _spotify_track_quality(track: Dict[str, Any], title: str, artist: str) -> fl
     track_base = strip_version_descriptors(track_title)
     title_similarity = similarity(track_base, requested_base)
     artist_similarity = similarity(track_artist, artist) if artist else 0.0
-    popularity = max(0.0, min(float(track.get("popularity") or 0) / 100.0, 1.0))
-
     if artist:
         quality = (
-            0.60 * title_similarity
-            + 0.30 * artist_similarity
-            + 0.10 * popularity
+            0.67 * title_similarity
+            + 0.33 * artist_similarity
         )
     else:
-        quality = 0.82 * title_similarity + 0.18 * popularity
+        quality = title_similarity
 
+    if (title_name_is_suspicious(track_title) or artist_name_is_suspicious(track_artist)
+            or not _playback_title_matches(title, track_title)
+            or (artist and not _playback_artist_matches(artist, [str(a.get("name") or "") for a in artists if isinstance(a, dict)]))):
+        return -1.0
     kind = version_kind(track_title, track_artist)
     penalty = version_preference_penalty(
         track_title,
         track_artist,
-        popularity=popularity,
+        popularity=0.0,
     )
     if penalty >= 1.0:
         return -1.0
@@ -1645,7 +1814,7 @@ def _spotify_track_quality(track: Dict[str, Any], title: str, artist: str) -> fl
     return quality + canonical_bonus - penalty
 
 
-@lru_cache(maxsize=512)
+@positive_cache(maxsize=512)
 def spotify_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
     token = get_spotify_access_token()
     base_title = strip_version_descriptors(title)
@@ -1667,13 +1836,15 @@ def spotify_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
             timeout=(2.5, 5),
         )
         if response.status_code != 200:
+            print(f"[SPOTIFY SEARCH] status={response.status_code}")
             return {
                 "spotify_url": f"https://open.spotify.com/search/{requests.utils.quote(query)}",
                 "catalog_query_title": base_title,
             }
         tracks = response.json().get("tracks", {}).get("items", [])
+        print(f"[SPOTIFY SEARCH] status=200 hits={len(tracks)}")
     except Exception as exc:
-        print(f"[SPOTIFY SEARCH ERROR] {exc}")
+        print(f"[SPOTIFY SEARCH ERROR] type={type(exc).__name__}")
         return {
             "spotify_url": f"https://open.spotify.com/search/{requests.utils.quote(query)}",
             "catalog_query_title": base_title,
@@ -1712,7 +1883,7 @@ def spotify_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
     }
 
 
-@lru_cache(maxsize=512)
+@positive_cache(maxsize=512)
 def apple_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
     base_title = strip_version_descriptors(title)
     query = f"{base_title} {artist}".strip()
@@ -1730,13 +1901,15 @@ def apple_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
             return {}
         results = response.json().get("results", [])
     except Exception as exc:
-        print(f"[APPLE LOOKUP ERROR] {exc}")
+        print(f"[APPLE LOOKUP ERROR] type={type(exc).__name__}")
         return {}
 
     def quality(item: Dict[str, Any]) -> float:
         track_title = str(item.get("trackName") or "")
         track_artist = str(item.get("artistName") or "")
-        if is_unwanted_version(track_title, track_artist):
+        if (is_unwanted_version(track_title, track_artist) or title_name_is_suspicious(track_title)
+                or artist_name_is_suspicious(track_artist) or not _playback_title_matches(title, track_title)
+                or (artist and not _playback_artist_matches(artist, [track_artist]))):
             return -1.0
 
         title_score = similarity(
@@ -1783,12 +1956,178 @@ def apple_lookup(title: str, artist: str, language: str) -> Dict[str, Any]:
     }
 
 
+@positive_cache(maxsize=256)
+def _spotify_title_only_candidates(title: str, language: str) -> List[Dict[str, Any]]:
+    """Exact-title canonical Spotify candidates for vocal disambiguation."""
+    token = get_spotify_access_token()
+    base_title = strip_version_descriptors(title)
+    if not token or not base_title:
+        return []
+    market = LANGUAGE_TO_MARKET.get(language, LANGUAGE_TO_MARKET["en"])["spotify"]
+    try:
+        response = requests.get(
+            "https://api.spotify.com/v1/search",
+            params={"q": base_title, "type": "track", "limit": 10, "market": market},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=(2.5, 5),
+        )
+        if response.status_code != 200:
+            return []
+        tracks = response.json().get("tracks", {}).get("items", [])
+    except Exception as exc:
+        print(f"[SPOTIFY TITLE-ONLY ERROR] {type(exc).__name__}")
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for rank, track in enumerate(tracks):
+        track_title = str(track.get("name") or "").strip()
+        artists = track.get("artists") or []
+        track_artist = sanitize_artist_name(
+            (artists[0] or {}).get("name") if artists else ""
+        )
+        if not track_title or not track_artist:
+            continue
+        title_score = _same_song_base_title(track_title, base_title)
+        if not _playback_title_matches(base_title, track_title) or artist_name_is_suspicious(track_artist):
+            continue
+        if version_kind(track_title, track_artist) != "canonical":
+            continue
+        track_id = str(track.get("id") or "").strip()
+        url = str((track.get("external_urls") or {}).get("spotify") or "")
+        if not url and track_id:
+            url = f"https://open.spotify.com/track/{track_id}"
+        album = track.get("album") or {}
+        results.append({
+            "title": track_title,
+            "artist": track_artist,
+            "spotify_url": url,
+            "spotify_popularity": int(track.get("popularity") or 0),
+            "spotify_title_rank": rank,
+            "spotify_title_score": round(title_score, 4),
+            "release_date": str(album.get("release_date") or ""),
+        })
+    return results
+
+
+@positive_cache(maxsize=256)
+def _apple_title_only_candidates(title: str, language: str) -> List[Dict[str, Any]]:
+    """Exact-title canonical Apple catalog candidates for cross-checking."""
+    base_title = strip_version_descriptors(title)
+    if not base_title:
+        return []
+    country = LANGUAGE_TO_MARKET.get(language, LANGUAGE_TO_MARKET["en"])["apple"]
+    try:
+        response = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": base_title, "entity": "song", "limit": 25, "country": country},
+            timeout=(2.5, 5),
+        )
+        if response.status_code != 200:
+            return []
+        items = response.json().get("results", [])
+    except Exception as exc:
+        print(f"[APPLE TITLE-ONLY ERROR] {type(exc).__name__}")
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for rank, item in enumerate(items):
+        track_title = str(item.get("trackName") or "").strip()
+        track_artist = sanitize_artist_name(item.get("artistName"))
+        if not track_title or not track_artist:
+            continue
+        title_score = _same_song_base_title(track_title, base_title)
+        if not _playback_title_matches(base_title, track_title) or artist_name_is_suspicious(track_artist):
+            continue
+        if version_kind(track_title, track_artist) != "canonical":
+            continue
+        artwork = str(item.get("artworkUrl100") or "")
+        if artwork:
+            artwork = artwork.replace("100x100bb", "600x600bb")
+        results.append({
+            "title": track_title,
+            "artist": track_artist,
+            "apple_music_url": str(item.get("trackViewUrl") or ""),
+            "cover_url": artwork,
+            "genre": str(item.get("primaryGenreName") or ""),
+            "apple_title_rank": rank,
+            "apple_title_score": round(title_score, 4),
+            "release_date": str(item.get("releaseDate") or ""),
+        })
+    return results
+
+
+def title_only_catalog_consensus(title: str, language: str) -> Dict[str, Any]:
+    """Return a canonical exact-title identity only when Spotify + Apple agree.
+
+    This is intentionally stricter than ordinary enrichment.  It is used to repair
+    corrupted artist metadata and to disambiguate singing/humming, where the user
+    normally wants the canonical recording rather than an obscure cover.
+    """
+    if not title:
+        return {}
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        spotify_future = executor.submit(_spotify_title_only_candidates, title, language)
+        apple_future = executor.submit(_apple_title_only_candidates, title, language)
+        spotify_candidates = spotify_future.result()
+        apple_candidates = apple_future.result()
+
+    agreements: List[Dict[str, Any]] = []
+    for spotify in spotify_candidates:
+        s_artist = str(spotify.get("artist") or "")
+        s_title = str(spotify.get("title") or "")
+        best_apple: Optional[Dict[str, Any]] = None
+        best_artist_score = 0.0
+        for apple in apple_candidates:
+            a_artist = str(apple.get("artist") or "")
+            a_title = str(apple.get("title") or "")
+            if not _playback_title_matches(s_title, a_title):
+                continue
+            artist_score = _artist_similarity(s_artist, a_artist)
+            if _playback_artist_matches(s_artist, [a_artist]) and artist_score > best_artist_score:
+                best_artist_score = artist_score
+                best_apple = apple
+        if best_apple is None:
+            continue
+
+        popularity = int(spotify.get("spotify_popularity") or 0)
+        spotify_rank = int(spotify.get("spotify_title_rank") or 0)
+        apple_rank = int(best_apple.get("apple_title_rank") or 0)
+        # Popularity is useful for distinguishing an established canonical track
+        # from an obscure same-title cover, but cross-catalog rank agreement also
+        # matters so popularity never acts alone.
+        consensus_score = (
+            max(0, 12 - spotify_rank)
+            + max(0, 10 - apple_rank)
+        )
+        merged = dict(spotify)
+        merged.update({
+            "apple_music_url": best_apple.get("apple_music_url", ""),
+            "cover_url": best_apple.get("cover_url", ""),
+            "genre": best_apple.get("genre", ""),
+            "apple_title_rank": apple_rank,
+            "catalog_artist_agreement": round(best_artist_score, 4),
+            "catalog_consensus_score": consensus_score,
+        })
+        agreements.append(merged)
+
+    if not agreements:
+        return {}
+    agreements.sort(
+        key=lambda item: (
+            int(item.get("catalog_consensus_score") or 0),
+            0,
+        ),
+        reverse=True,
+    )
+    unique_artists = {clean_text(a.get("artist", "")) for a in spotify_candidates + apple_candidates}
+    return dict(agreements[0], unique_artist_agreement=len(unique_artists) == 1)
+
 
 def _playback_artist_matches(recognized_artist: str, catalog_artists: List[str]) -> bool:
     """Playback-only artist identity check; never affects recognition scoring."""
     target = clean_text(recognized_artist)
     if not target:
-        return True
+        return False
     for raw_artist in catalog_artists:
         candidate = clean_text(raw_artist)
         if not candidate:
@@ -1797,27 +2136,21 @@ def _playback_artist_matches(recognized_artist: str, catalog_artists: List[str])
             return True
         # Allow normal multi-artist credit strings while still rejecting a
         # completely different performer/karaoke artist.
-        if candidate.startswith(target + " ") or target.startswith(candidate + " "):
-            return True
+        # Accept explicit collaboration separators, not arbitrary name prefixes.
+        for name, full in ((recognized_artist, raw_artist), (raw_artist, recognized_artist)):
+            parts = re.split(r"\s+(?:feat\.?|ft\.?|featuring|with|&|and)\s+|,\s*", name, flags=re.I)
+            if len(parts) > 1 and clean_text(parts[0]) == clean_text(full):
+                return True
     return False
 
 
 def _playback_title_matches(recognized_title: str, catalog_title: str) -> bool:
     """Playback-only title identity check; never affects recognition scoring."""
-    requested = clean_text(strip_version_descriptors(recognized_title))
-    returned = clean_text(strip_version_descriptors(catalog_title))
+    requested = clean_text(_song_identity_title(recognized_title))
+    returned = clean_text(_song_identity_title(catalog_title))
     if not requested or not returned:
         return False
-    if requested == returned:
-        return True
-
-    # Small natural extensions such as "Happy Birthday" -> "Happy Birthday to You"
-    # are allowed only at the playback-link layer; the artist must independently
-    # match before a URL is accepted.
-    if requested in returned or returned in requested:
-        extra_words = abs(len(requested.split()) - len(returned.split()))
-        return extra_words <= 3 and similarity(requested, returned) >= 0.78
-    return similarity(requested, returned) >= 0.94
+    return requested == returned or {requested, returned} == {"happy birthday", "happy birthday to you"}
 
 
 def _playback_context_is_derivative(
@@ -1826,7 +2159,8 @@ def _playback_context_is_derivative(
     collection_name: str = "",
 ) -> bool:
     """Reject remix/live/cover context when choosing the final playback URL."""
-    if version_kind(track_title, track_artist) != "canonical":
+    if (version_kind(track_title, track_artist) != "canonical"
+            or title_name_is_suspicious(track_title) or artist_name_is_suspicious(track_artist)):
         return True
     context = f"{track_title} {collection_name}".casefold()
     derivative_terms = (
@@ -1839,10 +2173,7 @@ def _playback_context_is_derivative(
     return any(term in context for term in derivative_terms)
 
 
-_spotify_direct_link_cache_lock = threading.Lock()
-_spotify_direct_link_success_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-
-
+@positive_cache(maxsize=512)
 def spotify_direct_canonical_lookup(
     title: str,
     artist: str,
@@ -1857,16 +2188,10 @@ def spotify_direct_canonical_lookup(
     token = get_spotify_access_token()
     base_title = strip_version_descriptors(title).strip()
     artist = (artist or "").strip()
-    if not token or not base_title:
+    if not token or not base_title or not artist or title_name_is_suspicious(base_title) or artist_name_is_suspicious(artist):
         return {}
 
     market = LANGUAGE_TO_MARKET.get(language, LANGUAGE_TO_MARKET["en"])["spotify"]
-    cache_key = (base_title.casefold(), artist.casefold(), market)
-    with _spotify_direct_link_cache_lock:
-        cached = _spotify_direct_link_success_cache.get(cache_key)
-    if cached:
-        return dict(cached)
-
     queries = []
     if artist:
         queries.append(f'track:"{base_title}" artist:"{artist}"')
@@ -1883,15 +2208,11 @@ def spotify_direct_canonical_lookup(
                 timeout=(2.5, 5),
             )
             if response.status_code != 200:
-                body = (response.text or "").replace("\n", " ")[:500]
-                print(
-                    f"[SPOTIFY DIRECT LINK HTTP {response.status_code}] "
-                    f"query={query!r} market={market} body={body}"
-                )
+                print(f"[SPOTIFY DIRECT LINK] status={response.status_code} market={market}")
                 continue
             tracks = response.json().get("tracks", {}).get("items", [])
         except Exception as exc:
-            print(f"[SPOTIFY DIRECT LINK ERROR] {type(exc).__name__}: {exc}")
+            print(f"[SPOTIFY DIRECT LINK ERROR] type={type(exc).__name__}")
             continue
 
         for track in tracks:
@@ -1926,7 +2247,7 @@ def spotify_direct_canonical_lookup(
                 continue
 
             popularity = int(track.get("popularity") or 0)
-            matches.append((popularity, {
+            matches.append((0, {
                 "title": track_title,
                 "artist": primary_artist,
                 "spotify_url": direct_url,
@@ -1945,12 +2266,10 @@ def spotify_direct_canonical_lookup(
 
     matches.sort(key=lambda pair: pair[0], reverse=True)
     result = matches[0][1]
-    with _spotify_direct_link_cache_lock:
-        _spotify_direct_link_success_cache[cache_key] = dict(result)
     return result
 
 
-@lru_cache(maxsize=512)
+@positive_cache(maxsize=512)
 def apple_direct_canonical_lookup(
     title: str,
     artist: str,
@@ -1960,7 +2279,7 @@ def apple_direct_canonical_lookup(
     base_title = strip_version_descriptors(title).strip()
     artist = (artist or "").strip()
     query = f"{base_title} {artist}".strip()
-    if not query:
+    if not query or not artist or title_name_is_suspicious(base_title) or artist_name_is_suspicious(artist):
         return {}
 
     country = LANGUAGE_TO_MARKET.get(language, LANGUAGE_TO_MARKET["en"])["apple"]
@@ -2065,13 +2384,10 @@ def attach_direct_canonical_playback_links(
         or candidate.get("apple_direct_verified")
     )
 
-    canonical_identity = spotify or apple
-    if canonical_identity and version_kind(title, artist) != "canonical":
-        candidate["title"] = str(canonical_identity.get("title") or title)
-        candidate["artist"] = str(canonical_identity.get("artist") or artist)
-        candidate["canonicalized_from_version"] = True
-        candidate["version_kind"] = "canonical"
-
+    # Link resolution is intentionally not allowed to rewrite recognized identity.
+    if (spotify or apple) and version_kind(title, artist) != "canonical":
+        # Do not mark the original as confirmed without updating the identity.
+        candidate["playback_link_verified"] = False
 
 
 def _autoplay_same_title_priority(candidate: Dict[str, Any]) -> Tuple[Any, ...]:
@@ -2114,7 +2430,7 @@ def _autoplay_same_title_priority(candidate: Dict[str, Any]) -> Tuple[Any, ...]:
         multi_source,
         strong_acr,
         canonical_catalog_match,
-        spotify_popularity,
+        0,
         confidence,
         selection_score,
         verified,
@@ -2169,7 +2485,7 @@ def _lyric_original_catalog_priority(candidate: Dict[str, Any]) -> Tuple[Any, ..
     )
     return (
         exact_catalog,
-        spotify_popularity,
+        int(spotify_canonical and apple_canonical),
         catalog_quality,
         int(candidate.get("groq_model_votes") or 0),
         int(candidate.get("genius_hits") or 0),
@@ -2204,7 +2520,7 @@ def prefer_canonical_lyric_same_title_result(
     group: List[Tuple[int, Dict[str, Any]]] = [(0, top)]
 
     for index, candidate in enumerate(ordered[1:], start=1):
-        if not _is_lyric_only_candidate(candidate):
+        if not _is_lyric_only_candidate(candidate) or not _playback_artist_matches(str(top.get("artist") or ""), [str(candidate.get("artist") or "")]):
             continue
         if _same_song_base_title(
             str(top.get("title") or ""),
@@ -2244,7 +2560,7 @@ def prefer_canonical_lyric_same_title_result(
         or (
             win_exact == top_exact == 1
             and (
-                win_pop >= top_pop + 12
+                win_pop > top_pop
                 or win_quality >= top_quality + 0.08
             )
         )
@@ -2259,6 +2575,41 @@ def prefer_canonical_lyric_same_title_result(
         f"artist={str(winner.get('artist') or '')!r}"
     )
     return ordered
+
+def prefer_independently_supported_original(candidates, acr_decisive):
+    """For uncertain vocal matches, use actual lyric evidence rather than popularity.
+
+    Never override a decisive clean music fingerprint solely from catalog rankings.
+    A same-title alternative needs repeated lyric evidence and both exact catalogs.
+    """
+    if not candidates:
+        return candidates
+    top = candidates[0]
+    sources = set(top.get("evidence_sources") or [])
+    if "lyrics" in sources or int(top.get("acr_pass_votes") or 0) >= 2:
+        return candidates
+    kind = top.get("version_kind") or version_kind(top.get("title", ""), top.get("artist", ""))
+    if acr_decisive and kind == "canonical" and top.get("recognition_type") != "humming":
+        return candidates
+    for i, c in enumerate(candidates[1:], 1):
+        if not _playback_title_matches(top.get("title", ""), c.get("title", "")):
+            continue
+        if _playback_artist_matches(top.get("artist", ""), [c.get("artist", "")]):
+            continue
+        if c.get("version_kind") != "canonical" or "lyrics" not in (c.get("evidence_sources") or []):
+            continue
+        hits = int(c.get("genius_hits") or 0)
+        models = int(c.get("groq_model_votes") or 0)
+        if hits < 2 or (models < 2 and hits < 3) or float(c.get("confidence") or 0) < 0.76:
+            continue
+        if not (c.get("spotify_is_canonical") and c.get("apple_is_canonical")):
+            continue
+        if float(top.get("selection_score") or 0) - float(c.get("selection_score") or 0) > 0.15:
+            continue
+        print("[ORIGINAL IDENTITY] promoted independently supported lyric candidate")
+        return [c] + candidates[:i] + candidates[i+1:]
+    return candidates
+
 
 def collapse_same_title_autoplay_choices(
     candidates: List[Dict[str, Any]],
@@ -2297,7 +2648,7 @@ def collapse_same_title_autoplay_choices(
             ) >= 0.98
             close_enough_to_compete = abs(anchor_score - candidate_score) <= 0.10
 
-            if same_base_title and close_enough_to_compete:
+            if same_base_title and close_enough_to_compete and _playback_artist_matches(str(anchor.get("artist") or ""), [str(candidate.get("artist") or "")]):
                 group.append(candidate)
             else:
                 keep.append(candidate)
@@ -2319,8 +2670,9 @@ def collapse_same_title_autoplay_choices(
 
 def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]:
     enriched = dict(candidate)
-    original_title = str(enriched.get("title") or "").strip()
-    original_artist = sanitize_artist_name(enriched.get("artist"))
+    original_title = repair_metadata(enriched.get("title"))
+    enriched["title"] = original_title
+    original_artist = sanitize_artist_name(enriched.get("artist")) or fallback_artist_for_title(original_title)
     enriched["artist"] = original_artist
     original_kind = version_kind(original_title, original_artist)
     original_penalty = version_preference_penalty(
@@ -2346,18 +2698,22 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
                 acr_spotify_url = f"https://open.spotify.com/track/{spotify_id}"
                 enriched["acr_spotify_url"] = acr_spotify_url
 
-    # Search the canonicalized base title in both catalogs.
+    # Search the canonicalized base title in both catalogs. If the provider artist
+    # looks corrupted, let the title drive the lookup so clean catalog metadata
+    # has a chance to repair the artist instead of searching for the garbage text.
+    suspicious_artist = artist_name_is_suspicious(original_artist)
+    catalog_lookup_artist = "" if suspicious_artist else original_artist
     with ThreadPoolExecutor(max_workers=2) as executor:
         spotify_future = executor.submit(
             spotify_lookup,
             original_title,
-            original_artist,
+            catalog_lookup_artist,
             language,
         )
         apple_future = executor.submit(
             apple_lookup,
             original_title,
-            original_artist,
+            catalog_lookup_artist,
             language,
         )
         spotify = spotify_future.result()
@@ -2370,6 +2726,64 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
     )
     apple_quality = float(apple.get("apple_match_quality") or 0.0)
 
+    # Artist repair / vocal canonicalization uses a separate title-only lookup and
+    # requires Spotify + Apple to agree.  Ambient/fingerprint recognition is never
+    # rewritten merely because another performer is more popular.
+    source_text = str(enriched.get("source") or "").casefold()
+    recognition_type = str(enriched.get("recognition_type") or "").casefold()
+    vocal_or_lyric_result = (
+        recognition_type == "humming"
+        or "groq" in source_text
+        or "genius" in source_text
+        or "lyrics" in source_text
+    )
+    catalog_consensus: Dict[str, Any] = {}
+    if suspicious_artist:
+        catalog_consensus = title_only_catalog_consensus(original_title, language)
+
+    if catalog_consensus:
+        consensus_artist = sanitize_artist_name(catalog_consensus.get("artist"))
+        consensus_title = str(catalog_consensus.get("title") or original_title).strip()
+        consensus_popularity = int(catalog_consensus.get("spotify_popularity") or 0)
+        current_popularity = int(spotify.get("spotify_popularity") or 0)
+        current_artist_matches = bool(
+            original_artist
+            and consensus_artist
+            and _artist_similarity(original_artist, consensus_artist) >= 0.82
+        )
+
+        repair_corrupt_artist = bool(
+            suspicious_artist
+            and consensus_artist
+            and _playback_title_matches(original_title, consensus_title)
+            and catalog_consensus.get("unique_artist_agreement")
+        )
+        prefer_vocal_canonical = False  # Catalog rank cannot identify a different performer.
+
+        if repair_corrupt_artist or prefer_vocal_canonical:
+            enriched["title"] = consensus_title or original_title
+            enriched["artist"] = consensus_artist or original_artist
+            original_artist = enriched["artist"]
+            if catalog_consensus.get("spotify_url"):
+                enriched["spotify_url"] = catalog_consensus["spotify_url"]
+            if catalog_consensus.get("apple_music_url"):
+                enriched["apple_music_url"] = catalog_consensus["apple_music_url"]
+            if catalog_consensus.get("cover_url"):
+                enriched["cover_url"] = catalog_consensus["cover_url"]
+            if catalog_consensus.get("genre"):
+                enriched["genre"] = catalog_consensus["genre"]
+            enriched["artist_repaired_from_catalog"] = repair_corrupt_artist
+            enriched["vocal_canonicalized_from_catalog"] = prefer_vocal_canonical
+            enriched["catalog_consensus_artist"] = consensus_artist
+            enriched["catalog_consensus_popularity"] = consensus_popularity
+            print(
+                "[CATALOG IDENTITY REPAIR] "
+                f"corrupt_artist={repair_corrupt_artist} "
+                f"vocal_canonical={prefer_vocal_canonical} "
+                f"title={_song_identity_title(consensus_title)!r} "
+                f"artist={consensus_artist!r}"
+            )
+
     if spotify.get("spotify_popularity") is not None:
         enriched["spotify_popularity"] = int(spotify.get("spotify_popularity") or 0)
     if spotify.get("spotify_match_quality") is not None:
@@ -2379,17 +2793,38 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
 
     # Canonicalization guard: require a strong catalog match and strong base-title
     # + artist agreement before replacing an identified alternate release.
+    # If title-only consensus repaired the identity, refresh the lookup reference
+    # values so later guards do not restore the corrupted/cover artist.
+    if enriched.get("artist_repaired_from_catalog") or enriched.get("vocal_canonicalized_from_catalog"):
+        repaired_title = str(enriched.get("title") or original_title).strip()
+        repaired_artist = sanitize_artist_name(enriched.get("artist"))
+        if repaired_title:
+            original_title = repaired_title
+        if repaired_artist:
+            original_artist = repaired_artist
+        original_kind = version_kind(original_title, original_artist)
+        # Refresh normal title+artist catalog lookups for the repaired identity.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            spotify_future = executor.submit(spotify_lookup, original_title, original_artist, language)
+            apple_future = executor.submit(apple_lookup, original_title, original_artist, language)
+            spotify = spotify_future.result()
+            apple = apple_future.result()
+        spotify_quality = float(spotify.get("spotify_match_quality") or 0.0)
+        spotify_popularity = max(
+            0.0,
+            min(float(spotify.get("spotify_popularity") or 0) / 100.0, 1.0),
+        )
+        apple_quality = float(apple.get("apple_match_quality") or 0.0)
+        if spotify.get("spotify_popularity") is not None:
+            enriched["spotify_popularity"] = int(spotify.get("spotify_popularity") or 0)
+        if spotify.get("spotify_match_quality") is not None:
+            enriched["spotify_match_quality"] = spotify_quality
+        if apple.get("apple_match_quality") is not None:
+            enriched["apple_match_quality"] = apple_quality
+
     spotify_title = str(spotify.get("title") or "")
     spotify_artist = sanitize_artist_name(spotify.get("artist"))
-    spotify_same_work = (
-        spotify_title
-        and _same_song_base_title(spotify_title, original_title) >= 0.94
-        and (
-            not original_artist
-            or not spotify_artist
-            or _artist_similarity(spotify_artist, original_artist) >= 0.72
-        )
-    )
+    spotify_same_work = bool(original_artist and spotify_artist and _playback_title_matches(original_title, spotify_title) and _playback_artist_matches(original_artist, [spotify_artist]))
     spotify_can_canonicalize = (
         spotify_quality >= 0.72
         and bool(spotify.get("spotify_is_canonical"))
@@ -2398,15 +2833,7 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
 
     apple_title = str(apple.get("title") or "")
     apple_artist = sanitize_artist_name(apple.get("artist"))
-    apple_same_work = (
-        apple_title
-        and _same_song_base_title(apple_title, original_title) >= 0.94
-        and (
-            not original_artist
-            or not apple_artist
-            or _artist_similarity(apple_artist, original_artist) >= 0.72
-        )
-    )
+    apple_same_work = bool(original_artist and apple_artist and _playback_title_matches(original_title, apple_title) and _playback_artist_matches(original_artist, [apple_artist]))
     apple_can_canonicalize = (
         apple_quality >= 0.72
         and bool(apple.get("apple_is_canonical"))
@@ -2429,11 +2856,11 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
         # For an already-canonical result, a strong Spotify lookup is still the
         # best playback URL. For unresolved derivatives, prefer no exact remix URL
         # over automatically launching the wrong version.
-        if original_kind == "canonical" and spotify_quality >= 0.66 and spotify.get("spotify_url"):
+        if original_kind == "canonical" and spotify_same_work and spotify_quality >= 0.66 and spotify.get("spotify_url"):
             enriched["spotify_url"] = spotify["spotify_url"]
         elif original_kind == "canonical" and acr_spotify_url:
             enriched["spotify_url"] = acr_spotify_url
-        elif spotify.get("spotify_url") and spotify_quality >= 0.78:
+        elif spotify_same_work and spotify.get("spotify_url") and spotify_quality >= 0.78:
             enriched["spotify_url"] = spotify["spotify_url"]
 
     # Apple Music gets the same canonical-release preference.
@@ -2444,14 +2871,14 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
             canonicalized = True
         if apple.get("apple_music_url"):
             enriched["apple_music_url"] = apple["apple_music_url"]
-    elif original_kind == "canonical" and apple_quality >= 0.64 and apple.get("apple_music_url"):
+    elif original_kind == "canonical" and apple_same_work and apple_quality >= 0.64 and apple.get("apple_music_url"):
         enriched["apple_music_url"] = apple["apple_music_url"]
 
     # Artwork/genre can safely come from the best catalog result even when URL
     # canonicalization was not strong enough to overwrite playback identity.
-    if apple.get("cover_url"):
+    if apple_same_work and apple.get("cover_url"):
         enriched["cover_url"] = apple["cover_url"]
-    if apple.get("genre"):
+    if apple_same_work and apple.get("genre"):
         enriched["genre"] = apple["genre"]
 
     # Lyric/Genius candidates benefit from strong canonical catalog formatting.
@@ -2476,29 +2903,8 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
     if traditional_fallback:
         final_artist = traditional_fallback
 
-    if not final_artist:
-        catalog_artist_options = [
-            (
-                spotify_artist,
-                spotify_quality,
-                _same_song_base_title(spotify_title, final_title)
-                if spotify_title else 0.0,
-            ),
-            (
-                apple_artist,
-                apple_quality,
-                _same_song_base_title(apple_title, final_title)
-                if apple_title else 0.0,
-            ),
-        ]
-        catalog_artist_options.sort(
-            key=lambda item: (item[1], item[2]),
-            reverse=True,
-        )
-        for catalog_artist, quality, title_match in catalog_artist_options:
-            if catalog_artist and quality >= 0.58 and title_match >= 0.84:
-                final_artist = catalog_artist
-                break
+    if artist_name_is_suspicious(final_artist):
+        final_artist = ""
 
     if not final_artist:
         final_artist = fallback_artist_for_title(final_title)
@@ -2517,19 +2923,24 @@ def enrich_candidate(candidate: Dict[str, Any], language: str) -> Dict[str, Any]
             version_preference_penalty(
                 final_title,
                 final_artist,
-                popularity=spotify_popularity,
+                popularity=0.0,
             ),
         )
 
     base_confidence = float(enriched.get("confidence") or 0.0)
+    spotify_quality = spotify_quality if spotify_same_work else 0.0
+    apple_quality = apple_quality if apple_same_work else 0.0
+    enriched["spotify_match_quality"] = spotify_quality
+    enriched["apple_match_quality"] = apple_quality
+    enriched["spotify_is_canonical"] = bool(spotify_can_canonicalize)
+    enriched["apple_is_canonical"] = bool(apple_can_canonicalize)
     catalog_confirmation = max(0.0, spotify_quality, apple_quality)
 
-    # Recognition evidence remains dominant, but the canonical catalog gets more
-    # influence than before and derivative versions now lose a substantial amount.
+    # Recognition evidence dominates; verified catalog identity contributes 12%.
+    # Spotify popularity is intentionally not required or used for ranking.
     selection_score = (
-        0.80 * base_confidence
+        0.88 * base_confidence
         + 0.12 * min(catalog_confirmation, 1.0)
-        + 0.08 * spotify_popularity
         - version_penalty
     )
 
@@ -2578,12 +2989,12 @@ def merge_candidates(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     for group in groups:
         for candidate in group:
-            title = str(candidate.get("title") or "").strip()
-            artist = str(candidate.get("artist") or "").strip()
-            if not title or is_unwanted_version(title, artist):
+            title = repair_metadata(candidate.get("title"))
+            artist = sanitize_artist_name(candidate.get("artist"))
+            if not title or title_name_is_suspicious(title) or is_unwanted_version(title, artist):
                 continue
 
-            incoming = dict(candidate)
+            incoming = dict(candidate, title=title, artist=artist)
             incoming_source = str(incoming.get("source") or "unknown")
             incoming_family = _source_family(incoming_source)
 
@@ -2710,8 +3121,8 @@ def merge_candidates(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def read_root() -> Dict[str, Any]:
     return {
         "status": "Reczt recognition backend online",
-        "version": "3.1",
-        "pipeline": "ACRCloud multi-pass consensus + Groq/Genius cross-check + strict canonical-release selection + Spotify + Apple Music",
+        "version": "3.3",
+        "pipeline": "ACRCloud multi-pass consensus + Groq/Genius cross-check + balanced canonical-release selection + Spotify + Apple Music",
     }
 
 
@@ -2740,6 +3151,9 @@ def recognize_audio(
     auto_play: str = Form("true"),
     background_queue: str = Form("false"),
 ) -> Dict[str, Any]:
+    request_id = uuid4().hex[:12]
+    started = time.monotonic()
+    timings = {}
     language = normalize_language(language)
     environment = normalize_environment(environment)
     vocal_isolation_requested = parse_bool(vocal_isolation)
@@ -2766,6 +3180,8 @@ def recognize_audio(
             # Preserve melody. Server preprocessing is deliberately limited to
             # silence trimming; recognition then compares full/raw/windowed views.
             trim_pcm_wav_silence(raw_path, processed_path, environment)
+            stage = time.monotonic()
+            timings["preprocess_ms"] = round((stage-started)*1000)
 
             acr_kind, acr_candidates, acr_meta = recognize_with_acrcloud_consensus(
                 raw_path,
@@ -2774,6 +3190,8 @@ def recognize_audio(
                 environment,
             )
 
+            timings["acr_ms"] = round((time.monotonic()-stage)*1000)
+            stage = time.monotonic()
             lyric_candidates: List[Dict[str, Any]] = []
             groq_meta: Dict[str, Any] = {
                 "attempted_models": [],
@@ -2801,8 +3219,13 @@ def recognize_audio(
                 if acr_candidates
                 else 0.0
             )
+            top_acr_title = str(acr_candidates[0].get("title") or "") if acr_candidates else ""
+            top_acr_artist = str(acr_candidates[0].get("artist") or "") if acr_candidates else ""
             should_crosscheck_lyrics = (
-                not acr_decisive
+                acr_kind == "humming"
+                or title_name_is_suspicious(top_acr_title)
+                or artist_name_is_suspicious(top_acr_artist)
+                or not acr_decisive
                 or top_acr_votes < 2
                 or top_acr_confidence < 0.88
             )
@@ -2814,7 +3237,10 @@ def recognize_audio(
                     secondary_audio_path=raw_path,
                 )
 
+            timings["lyrics_ms"] = round((time.monotonic()-stage)*1000)
+            stage = time.monotonic()
             combined = merge_candidates(acr_candidates, lyric_candidates)
+            print(f"[RECOGNITION {request_id}] acr_candidates={len(acr_candidates)} lyric_candidates={len(lyric_candidates)} stop={acr_meta.get('adaptive_stop_reason')} crosscheck={should_crosscheck_lyrics}")
 
             if not combined:
                 if groq_meta.get("all_models_rate_limited"):
@@ -2829,14 +3255,19 @@ def recognize_audio(
                 return {
                     "success": False,
                     "message": (
-                        "Could not confidently recognize this song. "
-                        "Try singing a clear 8–12 second melodic or lyric section."
+                        "Could not confidently recognize this song yet. "
+                        "Try another clear 8–12 second section."
                     ),
                     "retryable": True,
                 }
 
             # Enrich enough choices for robust ranking, but cap catalog traffic.
             results = enrich_candidates(combined[:5], language)
+            results = [c for c in results if not title_name_is_suspicious(c.get("title"))
+                       and not artist_name_is_suspicious(c.get("artist"))
+                       and not is_unwanted_version(c.get("title"), c.get("artist"))]
+            timings["catalog_ms"] = round((time.monotonic()-stage)*1000)
+            stage = time.monotonic()
             results.sort(
                 key=lambda c: (
                     c.get("selection_score")
@@ -2894,6 +3325,8 @@ def recognize_audio(
             # materially stronger canonical catalog signal. This is the narrow
             # cover-vs-original refinement; it does not alter any confidence.
             results = prefer_canonical_lyric_same_title_result(results)
+            results = prefer_independently_supported_original(results, acr_decisive)
+            print(f"[RECOGNITION {request_id}] ranked=" + repr([(c.get("title"), c.get("artist"), c.get("confidence"), c.get("selection_score"), c.get("evidence_sources")) for c in results[:3]]))
 
             # Recognition/ranking is finished. Rebuild playback links from each
             # candidate's final title + artist. This does not change confidence,
@@ -2904,6 +3337,9 @@ def recognize_audio(
                     language,
                 )
 
+            results = [c for c in results if not is_unwanted_version(c.get("title"), c.get("artist"))]
+            if not results:
+                return {"success": False, "message": "No verified song identity. Try another section.", "retryable": True}
             top = results[0]
             top_selection = float(
                 top.get("selection_score")
@@ -3018,6 +3454,21 @@ def recognize_audio(
                         "retryable": True,
                     }
 
+            # Conservative guard against unsupported single-pass/lyric-only guesses.
+            # A strong single ACR match still works; catalog presence alone is not evidence.
+            if auto_play_requested or background_queue_requested:
+                family = set(top.get("evidence_sources") or [])
+                top_matches_acr = bool(acr_candidates and _candidate_match_strength(top, acr_candidates[0]) > 0)
+                top_acr_decisive = bool(acr_decisive and top_matches_acr)
+                strong_evidence = (evidence_count >= 2 or acr_votes >= 2 or
+                    ("acrcloud" in family and top_raw_confidence >= 0.88 and top_acr_decisive) or
+                    ("acrcloud" in family and top_raw_confidence >= 0.93 and top_canonicalized and top.get("spotify_is_canonical") and top.get("apple_is_canonical")) or
+                    ("lyrics" in family and int(top.get("genius_hits") or 0) >= 2 and
+                     int(top.get("groq_model_votes") or 0) >= 2 and top_raw_confidence >= 0.76))
+                if not strong_evidence and (top_raw_confidence < 0.80 or ("acrcloud" in family and not top_acr_decisive and acr_votes < 2)):
+                    print(f"[RECOGNITION {request_id}] rejected=weak_evidence confidence={top_raw_confidence:.3f}")
+                    return {"success": False, "message": "Could not confidently recognize this song yet. Try another clear section.", "retryable": True}
+
             # Auto Play should speak "first or second" only when the secondary
             # candidate is itself playable as a verified canonical track. The top
             # recognized result is never removed, and no score/order is changed.
@@ -3038,15 +3489,20 @@ def recognize_audio(
                 # top-three resolutions are reused; only a newly promoted choice
                 # needs an additional lookup.
                 for candidate in collapsed_results[:3]:
-                    if not candidate.get("playback_link_verified"):
+                    if "playback_link_verified" not in candidate:
                         attach_direct_canonical_playback_links(candidate, language)
 
                 verified_results = [
                     candidate
                     for candidate in collapsed_results
-                    if candidate.get("playback_link_verified")
+                    if candidate.get("playback_link_verified") and float(candidate.get("confidence") or 0) >= 0.55
                 ]
-                client_results = verified_results or [collapsed_results[0]]
+                # Preserve top identity even if another result has a direct link.
+                # Do not replace recognition with a lower-scoring playable song.
+                client_results = [top] + [c for c in verified_results if c is not top and candidate_key(c.get("title", ""), c.get("artist", "")) != candidate_key(top.get("title", ""), top.get("artist", ""))]
+                if not top.get("playback_link_verified"):
+                    client_results = [top]
+                    print(f"[RECOGNITION {request_id}] no_verified_direct_link; keeping recognized identity and search fallbacks")
 
             # Backward-compatible top-level fields plus a scored candidate list.
             # recognition_meta intentionally contains no transcript/audio content.
@@ -3064,7 +3520,7 @@ def recognize_audio(
                 "recognition_type": top.get("recognition_type", acr_kind),
                 "results": client_results[:3],
                 "recognition_meta": {
-                    "pipeline_version": "3.1",
+                    "pipeline_version": "3.3",
                     "environment": environment,
                     "acr_passes_attempted": acr_meta.get("passes_attempted", 0),
                     "acr_passes_with_candidates": acr_meta.get(
@@ -3072,6 +3528,7 @@ def recognize_audio(
                         0,
                     ),
                     "acr_top_votes": acr_meta.get("top_votes", 0),
+                    "acr_provider_statuses": acr_meta.get("provider_statuses", []),
                     "lyric_crosscheck_used": should_crosscheck_lyrics,
                     "groq_models_attempted": len(
                         groq_meta.get("attempted_models") or []
@@ -3082,14 +3539,20 @@ def recognize_audio(
                     "vocal_isolation_requested": vocal_isolation_requested,
                 },
             }
+            timings["playback_decision_ms"] = round((time.monotonic()-stage)*1000)
+            response["recognition_meta"]["timings_ms"] = timings.copy()
+            response["recognition_meta"]["request_id"] = request_id
+            print(f"[RECOGNITION {request_id}] success title={top.get('title')!r} artist={top.get('artist')!r} confidence={top_raw_confidence:.3f} score={top_selection:.3f} sources={top.get('evidence_sources')} spotify_verified={top.get('spotify_direct_verified')} apple_verified={top.get('apple_direct_verified')}")
             return response
 
         except HTTPException:
             raise
         except Exception as exc:
-            print(f"[SERVER ERROR] {type(exc).__name__}: {exc}")
+            print(f"[SERVER ERROR {request_id}] type={type(exc).__name__}")
             raise HTTPException(
                 status_code=500,
                 detail="Recognition server error",
             ) from exc
+        finally:
+            print(f"[RECOGNITION {request_id}] total_ms={round((time.monotonic()-started)*1000)} stages={timings}")
 
